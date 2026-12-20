@@ -8,12 +8,14 @@
  * - DB (D1 Database binding)
  * - JWT_SECRET (Secret: >= 32 random chars for HS256 session JWTs)
  * - GOOGLE_CLIENT_ID (Var/Secret: comma-separated Web/Android Google OAuth Client IDs)
+ * - FIREBASE_PROJECT_ID (Var: default "gen-lang-client-0983345246")
  * - ADMIN_BOOTSTRAP_EMAIL (Var: default "mdm683535@gmail.com")
  * - ALLOWED_ORIGINS (Var: comma-separated allowed Web Admin Panel origins, e.g. "https://admin.example.com")
  * - REQUIRE_ADMOB_SSV (Var: "true" | "false", defaults to "false" unless SSV callback URL is live)
  */
 
 const DEFAULT_BOOTSTRAP_ADMIN = "mdm683535@gmail.com";
+const DEFAULT_FIREBASE_PROJECT_ID = "gen-lang-client-0983345246";
 const MAX_COINS = 10_000_000;
 const MAX_GEMS = 10_000_000;
 const MAX_ADMIN_COIN_DELTA = 1_000_000;
@@ -43,12 +45,18 @@ const AD_REWARD_CONFIG = Object.freeze({
   DEAL_DIAMONDS: { currency: "DIAMONDS", amount: 5, dailyLimit: 1, kind: "AD_DEAL_REWARD", label: "Daily Diamond Deal Ad" },
 });
 
-// Spin wheel & season reward server-side tables (prevents arbitrary client credit amounts)
+// Spin wheel & season reward server-side tables (exact parity with LudoHomeDialogs.kt & SocialAndEventScreens.kt)
 const SPIN_REWARD_TABLE = Object.freeze({
+  spin_50: { currency: "COINS", amount: 50 },
   spin_75: { currency: "COINS", amount: 75 },
+  spin_100: { currency: "COINS", amount: 100 },
+  spin_125: { currency: "COINS", amount: 125 },
   spin_150: { currency: "COINS", amount: 150 },
+  spin_200: { currency: "COINS", amount: 200 },
   spin_250: { currency: "COINS", amount: 250 },
+  spin_300: { currency: "COINS", amount: 300 },
   spin_400: { currency: "COINS", amount: 400 },
+  spin_500: { currency: "COINS", amount: 500 },
   spin_600: { currency: "COINS", amount: 600 },
   spin_gem_3: { currency: "DIAMONDS", amount: 3 },
   spin_gem_5: { currency: "DIAMONDS", amount: 5 },
@@ -56,12 +64,15 @@ const SPIN_REWARD_TABLE = Object.freeze({
 });
 
 const EVENT_REWARD_TABLE = Object.freeze({
-  season28_tier_1: { currency: "COINS", amount: 100 },
-  season28_tier_2: { currency: "COINS", amount: 200 },
-  season28_tier_3: { currency: "DIAMONDS", amount: 5 },
+  season28_tier_1: { currency: "COINS", amount: 150 },
+  season28_tier_2: { currency: "COINS", amount: 350 },
+  season28_tier_3: { currency: "COINS", amount: 750 },
   season28_tier_4: { currency: "COINS", amount: 400 },
   season28_tier_5: { currency: "DIAMONDS", amount: 10 },
   season28_tier_6: { currency: "COINS", amount: 750 },
+  goal_roll_5: { currency: "COINS", amount: 100 },
+  goal_capture_1: { currency: "COINS", amount: 200 },
+  goal_finish_1: { currency: "COINS", amount: 250 },
   goal_play_1: { currency: "COINS", amount: 75 },
   goal_win_1: { currency: "COINS", amount: 150 },
   goal_win_3: { currency: "DIAMONDS", amount: 4 },
@@ -232,6 +243,74 @@ async function verifyGoogleIdToken(idToken, env) {
   return {
     uid: `g_${String(payload.sub)}`,
     googleSub: String(payload.sub),
+    email: String(payload.email || "").trim().toLowerCase(),
+    emailVerified: payload.email_verified === true,
+    name: String(payload.name || "").trim(),
+    picture: String(payload.picture || "").trim(),
+  };
+}
+
+// Firebase Auth ID Token JWKS Cache & Verifier (RS256 via Google SecureToken)
+let cachedFirebaseJwks = { keys: [], expiresAt: 0 };
+async function getFirebaseJwks() {
+  if (cachedFirebaseJwks.keys.length > 0 && Date.now() < cachedFirebaseJwks.expiresAt) {
+    return cachedFirebaseJwks.keys;
+  }
+  const resp = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
+  if (!resp.ok) throw new HttpError(502, "Failed to fetch Firebase SecureToken JWKS certificates");
+  const data = await resp.json();
+  cachedFirebaseJwks = {
+    keys: Array.isArray(data.keys) ? data.keys : [],
+    expiresAt: Date.now() + 60 * 60 * 1000,
+  };
+  return cachedFirebaseJwks.keys;
+}
+
+async function verifyFirebaseIdToken(idToken, env) {
+  const parts = String(idToken || "").split(".");
+  if (parts.length !== 3) throw new HttpError(401, "Invalid Firebase ID token");
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = base64UrlDecodeJson(headerB64);
+  const payload = base64UrlDecodeJson(payloadB64);
+
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new HttpError(401, "Unsupported Firebase ID token header");
+  }
+  const projectId = String(env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new HttpError(401, "Invalid Firebase token issuer");
+  }
+  if (String(payload.aud || "") !== projectId) {
+    throw new HttpError(401, "Firebase ID token audience mismatch");
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    throw new HttpError(401, "Firebase ID token expired");
+  }
+  const sub = String(payload.sub || "").trim();
+  if (!sub || sub.length > 128) throw new HttpError(401, "Firebase token missing valid subject");
+
+  const keys = await getFirebaseJwks();
+  const jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) throw new HttpError(401, "Unknown Firebase signing key");
+
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  const ok = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    cryptoKey,
+    base64UrlDecodeToBytes(sigB64),
+    textEncoder.encode(`${headerB64}.${payloadB64}`)
+  );
+  if (!ok) throw new HttpError(401, "Invalid Firebase ID token signature");
+
+  return {
+    uid: sub,
     email: String(payload.email || "").trim().toLowerCase(),
     emailVerified: payload.email_verified === true,
     name: String(payload.name || "").trim(),
@@ -504,8 +583,40 @@ function serializeRoom(row) {
 }
 
 // ---------------------------------------------------------------------------
-// AUTH & ACCESS CONTROL MIDDLEWARE
+// D1 BINDING RESOLUTION & AUTH MIDDLEWARE
 // ---------------------------------------------------------------------------
+function resolveDatabaseBinding(env) {
+  if (env && env.DB && typeof env.DB.prepare === "function") {
+    return { bindingName: "DB", db: env.DB };
+  }
+  const preferredNames = ["DATABASE", "D1", "LUDO_DB", "LUDO_CROWN_DB", "ludo_crown_db"];
+  for (const name of preferredNames) {
+    if (env && env[name] && typeof env[name].prepare === "function") {
+      return { bindingName: name, db: env[name] };
+    }
+  }
+  if (env && typeof env === "object") {
+    for (const [key, val] of Object.entries(env)) {
+      if (val && typeof val === "object" && typeof val.prepare === "function") {
+        return { bindingName: key, db: val };
+      }
+    }
+  }
+  return { bindingName: null, db: null };
+}
+
+function requireDatabase(env) {
+  const { db } = resolveDatabaseBinding(env);
+  if (!db) {
+    throw new HttpError(
+      503,
+      "D1 database binding 'DB' is not attached to this Cloudflare Worker. Bind D1 to 'DB' in wrangler.toml or Cloudflare Dashboard.",
+      "D1_NOT_BOUND"
+    );
+  }
+  return db;
+}
+
 async function resolveAdminStatus(db, uid, email, env) {
   const bootstrap = String(env.ADMIN_BOOTSTRAP_EMAIL || DEFAULT_BOOTSTRAP_ADMIN)
     .trim()
@@ -532,12 +643,13 @@ async function requireAuth(request, env) {
   const claims = await verifyJwt(token, env.JWT_SECRET);
   if (!claims.uid) throw new HttpError(401, "Invalid session claims");
 
-  const user = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?")
+  const db = requireDatabase(env);
+  const user = await db.prepare("SELECT * FROM users WHERE user_id = ?")
     .bind(claims.uid)
     .first();
   if (!user) throw new HttpError(401, "User account not found");
 
-  const adminInfo = await resolveAdminStatus(env.DB, user.user_id, user.email, env);
+  const adminInfo = await resolveAdminStatus(db, user.user_id, user.email, env);
   return { uid: user.user_id, email: user.email, user, ...adminInfo };
 }
 
@@ -833,9 +945,40 @@ async function handleGoogleAuth(request, env) {
   if (!googleUser.emailVerified) {
     throw new HttpError(403, "Google account email must be verified");
   }
-  const settings = await getSettings(env.DB);
-  const { user, wallet, created } = await ensureUserBootstrap(env.DB, googleUser, settings);
-  const adminInfo = await resolveAdminStatus(env.DB, user.user_id, user.email, env);
+  const db = requireDatabase(env);
+  const settings = await getSettings(db);
+  const { user, wallet, created } = await ensureUserBootstrap(db, googleUser, settings);
+  const adminInfo = await resolveAdminStatus(db, user.user_id, user.email, env);
+  const token = await signJwt(
+    { uid: user.user_id, email: user.email, role: adminInfo.role },
+    env.JWT_SECRET
+  );
+
+  return jsonResponse(
+    {
+      token,
+      created,
+      isAdmin: adminInfo.isAdmin,
+      role: adminInfo.role,
+      user: serializeUser(user, wallet),
+      wallet: serializeWallet(wallet, user),
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleFirebaseAuth(request, env) {
+  const body = await readJsonBody(request);
+  const idToken = String(body.idToken || "").trim();
+  if (!idToken) throw new HttpError(400, "idToken is required");
+
+  const fbUser = await verifyFirebaseIdToken(idToken, env);
+  const db = requireDatabase(env);
+  const settings = await getSettings(db);
+  const { user, wallet, created } = await ensureUserBootstrap(db, fbUser, settings);
+  const adminInfo = await resolveAdminStatus(db, user.user_id, user.email, env);
   const token = await signJwt(
     { uid: user.user_id, email: user.email, role: adminInfo.role },
     env.JWT_SECRET
@@ -1029,7 +1172,14 @@ async function handleClaimSpinReward(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
   const body = await readJsonBody(request);
-  const slotId = String(body.slotId || "").trim();
+  let slotId = String(body.slotId || "").trim();
+  if (!slotId && body.rewardAmount !== undefined) {
+    const allowedSpinWedges = new Set([50, 75, 100, 125, 150, 200, 300, 500]);
+    const numericAmt = Math.trunc(Number(body.rewardAmount));
+    if (allowedSpinWedges.has(numericAmt)) {
+      slotId = `spin_${numericAmt}`;
+    }
+  }
   const reward = SPIN_REWARD_TABLE[slotId];
   if (!reward) throw new HttpError(400, "Invalid spin reward slot");
 
@@ -1072,7 +1222,13 @@ async function handleClaimEventReward(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
   const body = await readJsonBody(request);
-  const rewardKey = String(body.rewardKey || "").trim();
+  let rewardKey = String(body.rewardKey || "").trim();
+  if (!rewardKey && body.tier !== undefined) {
+    rewardKey = `season28_tier_${Math.trunc(Number(body.tier))}`;
+  } else if (!rewardKey && body.goalId) {
+    const cleanGoal = String(body.goalId).trim().replace(/^goal_/, "");
+    rewardKey = `goal_${cleanGoal}`;
+  }
   const reward = EVENT_REWARD_TABLE[rewardKey];
   if (!reward) throw new HttpError(400, "Invalid event reward key");
 
@@ -2208,22 +2364,28 @@ async function handleAdminAdjustWallet(request, env, targetUid) {
   }
 
   let nextDiamonds = curDiamonds;
+  let explicitBonusGems = null;
   if (body.setDiamonds !== undefined) {
     nextDiamonds = clamp(body.setDiamonds, 0, MAX_GEMS);
   } else if (body.diamondDelta !== undefined) {
     const dDelta = clamp(body.diamondDelta, -MAX_ADMIN_GEM_DELTA, MAX_ADMIN_GEM_DELTA);
     nextDiamonds = clamp(curDiamonds + dDelta, 0, MAX_GEMS);
+  } else if (body.setBonusGems !== undefined) {
+    explicitBonusGems = clamp(body.setBonusGems, 0, MAX_GEMS);
+    nextDiamonds = computeRoyalGems({ ...targetUser, bonus_gems: explicitBonusGems });
   }
 
   const coinDiff = nextCoins - curCoins;
   const diamondDiff = nextDiamonds - curDiamonds;
-  const bonusGemDelta = diamondDiff; // Keeps computeRoyalGems + wallet in sync!
+  const nextBonusGemsVal = explicitBonusGems !== null
+    ? explicitBonusGems
+    : Math.max(0, Number(targetUser.bonus_gems) + diamondDiff);
   const reason = String(body.reason || "Admin Panel adjustment").slice(0, 140);
   const now = Date.now();
 
   const stmts = [
-    env.DB.prepare("UPDATE users SET coins = ?, bonus_gems = MAX(0, bonus_gems + ?), updated_at = ? WHERE user_id = ?")
-      .bind(nextCoins, bonusGemDelta, now, targetUid),
+    env.DB.prepare("UPDATE users SET coins = ?, bonus_gems = ?, updated_at = ? WHERE user_id = ?")
+      .bind(nextCoins, nextBonusGemsVal, now, targetUid),
     env.DB.prepare(
       `INSERT INTO wallets (user_id, username, coins, diamonds, gems, royal_gems, status, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2280,7 +2442,9 @@ async function handleAdminModerateUser(request, env, targetUid) {
   const body = await readJsonBody(request);
   const action = String(body.action || "").toUpperCase();
   const reason = String(body.reason || "").trim().slice(0, 200);
+  const durationMinutes = clamp(body.durationMinutes ?? 0, 0, 8760 * 60);
   const durationHours = clamp(body.durationHours ?? 0, 0, 8760);
+  const customLabel = String(body.durationLabel || "").trim().slice(0, 40);
   const target = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(targetUid).first();
   if (!target) throw new HttpError(404, "Target user not found");
 
@@ -2300,8 +2464,11 @@ async function handleAdminModerateUser(request, env, targetUid) {
   } else if (action === "SUSPEND" || action === "TEMPORARY_BAN") {
     banned = 0;
     status = "suspended";
-    bannedUntil = durationHours > 0 ? now + durationHours * 3_600_000 : now + 24 * 3_600_000;
-    durationLabel = durationHours > 0 ? `${durationHours}h` : "24h";
+    const totalMs = durationMinutes > 0
+      ? durationMinutes * 60_000
+      : (durationHours > 0 ? durationHours * 3_600_000 : 24 * 3_600_000);
+    bannedUntil = now + totalMs;
+    durationLabel = customLabel || (durationMinutes > 0 ? `${durationMinutes}m` : (durationHours > 0 ? `${durationHours}h` : "24h"));
     historyAction = "SUSPEND";
   } else if (action === "UNDER_REVIEW") {
     banned = 0;
@@ -2696,8 +2863,84 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
 }
 
 // ---------------------------------------------------------------------------
-// WORKER ROUTER & CRON ENTRYPOINTS
+// HEALTH & WORKER ROUTER & CRON ENTRYPOINTS
 // ---------------------------------------------------------------------------
+async function handleHealth(request, env) {
+  const { bindingName, db } = resolveDatabaseBinding(env);
+  if (!db) {
+    return jsonResponse(
+      {
+        ok: false,
+        status: "degraded",
+        service: "ludo-crown-backend",
+        error: "D1 database binding 'DB' is not configured on this Worker.",
+        database: {
+          bound: false,
+          expectedBinding: "DB",
+          connected: false,
+          schemaReady: false,
+        },
+        timestamp: Date.now(),
+      },
+      503,
+      request,
+      env
+    );
+  }
+
+  try {
+    await db.prepare("SELECT 1 AS alive").first();
+    const tablesRes = await db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'wallets', 'transactions', 'game_settings')"
+      )
+      .all();
+    const foundTables = (tablesRes.results || []).map((r) => r.name);
+    const required = ["users", "wallets", "transactions", "game_settings"];
+    const missingTables = required.filter((t) => !foundTables.includes(t));
+    const schemaReady = missingTables.length === 0;
+
+    return jsonResponse(
+      {
+        ok: true,
+        status: schemaReady ? "healthy" : "schema_pending",
+        service: "ludo-crown-backend",
+        database: {
+          bound: true,
+          binding: bindingName,
+          connected: true,
+          schemaReady,
+          missingTables,
+        },
+        authConfigured: Boolean(env.JWT_SECRET && String(env.JWT_SECRET).length >= 16),
+        timestamp: Date.now(),
+      },
+      200,
+      request,
+      env
+    );
+  } catch (err) {
+    return jsonResponse(
+      {
+        ok: false,
+        status: "unhealthy",
+        service: "ludo-crown-backend",
+        error: String(err?.message || "D1 query failed"),
+        database: {
+          bound: true,
+          binding: bindingName,
+          connected: false,
+          schemaReady: false,
+        },
+        timestamp: Date.now(),
+      },
+      503,
+      request,
+      env
+    );
+  }
+}
+
 async function routeRequest(request, env) {
   if (request.method === "OPTIONS") {
     const cors = getCorsHeaders(request, env);
@@ -2707,119 +2950,154 @@ async function routeRequest(request, env) {
     return new Response(null, { status: 204, headers: cors });
   }
 
+  // Normalize duplicate slashes and trailing slashes for reliable routing
   const url = new URL(request.url);
-  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const path = url.pathname.replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
   const method = request.method.toUpperCase();
 
-  // Public health & AdMob SSV callback
-  if (method === "GET" && path === "/api/health") {
-    await env.DB.prepare("SELECT 1").first();
-    return jsonResponse({ ok: true, service: "ludo-crown-worker", timestamp: Date.now() }, 200, request, env);
+  // Root & Health routes (always valid JSON)
+  if ((method === "GET" || method === "HEAD") && (path === "/api/health" || path === "/health")) {
+    return handleHealth(request, env);
   }
+  if (method === "GET" && path === "/") {
+    return jsonResponse(
+      {
+        ok: true,
+        service: "ludo-crown-backend",
+        version: "1.1.0",
+        health: "/api/health",
+        endpoints: [
+          "/api/health",
+          "/api/auth/google",
+          "/api/auth/firebase",
+          "/api/auth/session",
+          "/api/me",
+          "/api/me/wallet",
+          "/api/rewards/daily",
+          "/api/rewards/spin",
+          "/api/rewards/event",
+          "/api/rewards/ad",
+          "/api/shop/iap/fulfill",
+          "/api/matches/outcome",
+          "/api/admin/users",
+        ],
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  // Attach resolved D1 handle to `env.DB` for downstream handlers if named differently in dashboard
+  const resolved = resolveDatabaseBinding(env);
+  const runtimeEnv = resolved.db && env.DB !== resolved.db ? { ...env, DB: resolved.db } : env;
+
   if (method === "GET" && path === "/api/admob/ssv") {
-    return handleAdMobSsvCallback(request, env);
+    requireDatabase(runtimeEnv);
+    return handleAdMobSsvCallback(request, runtimeEnv);
   }
 
   // Authentication
-  if (method === "POST" && path === "/api/auth/google") return handleGoogleAuth(request, env);
-  if (method === "GET" && path === "/api/auth/session") return handleGetSession(request, env);
+  if (method === "POST" && path === "/api/auth/google") return handleGoogleAuth(request, runtimeEnv);
+  if (method === "POST" && path === "/api/auth/firebase") return handleFirebaseAuth(request, runtimeEnv);
+  if (method === "GET" && path === "/api/auth/session") return handleGetSession(request, runtimeEnv);
 
   // Player Profile & Wallet
-  if (method === "GET" && path === "/api/me") return handleGetSession(request, env);
-  if (method === "PATCH" && path === "/api/me/profile") return handleUpdateProfile(request, env);
-  if (method === "POST" && path === "/api/me/presence") return handlePresence(request, env);
-  if (method === "POST" && path === "/api/me/ban-restore") return handleSelfBanAutoRestore(request, env);
-  if (method === "GET" && path === "/api/me/wallet") return handleGetWalletAndHistory(request, env);
+  if (method === "GET" && path === "/api/me") return handleGetSession(request, runtimeEnv);
+  if (method === "PATCH" && path === "/api/me/profile") return handleUpdateProfile(request, runtimeEnv);
+  if (method === "POST" && path === "/api/me/presence") return handlePresence(request, runtimeEnv);
+  if (method === "POST" && path === "/api/me/ban-restore") return handleSelfBanAutoRestore(request, runtimeEnv);
+  if (method === "GET" && path === "/api/me/wallet") return handleGetWalletAndHistory(request, runtimeEnv);
 
   // Economy Rewards & IAP
-  if (method === "POST" && path === "/api/rewards/daily") return handleClaimDailyReward(request, env);
-  if (method === "POST" && path === "/api/rewards/spin") return handleClaimSpinReward(request, env);
-  if (method === "POST" && path === "/api/rewards/event") return handleClaimEventReward(request, env);
-  if (method === "POST" && path === "/api/rewards/ad") return handleClaimAdReward(request, env);
-  if (method === "POST" && path === "/api/shop/iap/fulfill") return handleIapFulfill(request, env);
+  if (method === "POST" && path === "/api/rewards/daily") return handleClaimDailyReward(request, runtimeEnv);
+  if (method === "POST" && path === "/api/rewards/spin") return handleClaimSpinReward(request, runtimeEnv);
+  if (method === "POST" && path === "/api/rewards/event") return handleClaimEventReward(request, runtimeEnv);
+  if (method === "POST" && path === "/api/rewards/ad") return handleClaimAdReward(request, runtimeEnv);
+  if (method === "POST" && path === "/api/shop/iap/fulfill") return handleIapFulfill(request, runtimeEnv);
 
   // 3D Dice Store
-  if (method === "GET" && path === "/api/dice/catalog") return handleGetDiceCatalog(request, env);
-  if (method === "POST" && path === "/api/dice/purchase") return handlePurchaseDice(request, env);
-  if (method === "POST" && path === "/api/dice/equip") return handleEquipDice(request, env, false);
-  if (method === "POST" && path === "/api/dice/unequip") return handleEquipDice(request, env, true);
+  if (method === "GET" && path === "/api/dice/catalog") return handleGetDiceCatalog(request, runtimeEnv);
+  if (method === "POST" && path === "/api/dice/purchase") return handlePurchaseDice(request, runtimeEnv);
+  if (method === "POST" && path === "/api/dice/equip") return handleEquipDice(request, runtimeEnv, false);
+  if (method === "POST" && path === "/api/dice/unequip") return handleEquipDice(request, runtimeEnv, true);
 
   // Leaderboard, Config, Reports, Tournaments
-  if (method === "GET" && path === "/api/leaderboard") return handleGetLeaderboard(request, env);
-  if (method === "GET" && path === "/api/config/settings") return handleGetGameSettings(request, env);
-  if (method === "POST" && path === "/api/reports") return handleCreateReport(request, env);
-  if (method === "GET" && path === "/api/tournaments") return handleListTournaments(request, env);
+  if (method === "GET" && path === "/api/leaderboard") return handleGetLeaderboard(request, runtimeEnv);
+  if (method === "GET" && path === "/api/config/settings") return handleGetGameSettings(request, runtimeEnv);
+  if (method === "POST" && path === "/api/reports") return handleCreateReport(request, runtimeEnv);
+  if (method === "GET" && path === "/api/tournaments") return handleListTournaments(request, runtimeEnv);
 
   let m;
   if ((m = path.match(/^\/api\/tournaments\/([^/]+)\/(join|leave)$/)) && method === "POST") {
-    return handleJoinTournament(request, env, m[1], m[2] === "join");
+    return handleJoinTournament(request, runtimeEnv, m[1], m[2] === "join");
   }
 
   // Online Rooms & Matches
-  if (method === "GET" && path === "/api/rooms/waiting") return handleListRooms(request, env, "waiting");
-  if (method === "GET" && path === "/api/rooms/mine") return handleListRooms(request, env, "mine");
-  if (method === "POST" && path === "/api/rooms") return handleCreateRoom(request, env);
-  if (method === "POST" && path === "/api/rooms/join") return handleJoinRoom(request, env);
-  if ((m = path.match(/^\/api\/rooms\/([^/]+)$/)) && method === "GET") return handleGetRoom(request, env, m[1]);
+  if (method === "GET" && path === "/api/rooms/waiting") return handleListRooms(request, runtimeEnv, "waiting");
+  if (method === "GET" && path === "/api/rooms/mine") return handleListRooms(request, runtimeEnv, "mine");
+  if (method === "POST" && path === "/api/rooms") return handleCreateRoom(request, runtimeEnv);
+  if (method === "POST" && path === "/api/rooms/join") return handleJoinRoom(request, runtimeEnv);
+  if ((m = path.match(/^\/api\/rooms\/([^/]+)$/)) && method === "GET") return handleGetRoom(request, runtimeEnv, m[1]);
   if ((m = path.match(/^\/api\/rooms\/([^/]+)\/(start|roll|move|timeout)$/)) && method === "POST") {
-    return handleRoomStateUpdate(request, env, m[1], m[2]);
+    return handleRoomStateUpdate(request, runtimeEnv, m[1], m[2]);
   }
   if ((m = path.match(/^\/api\/rooms\/([^/]+)\/leave$/)) && method === "POST") {
-    return handleLeaveRoom(request, env, m[1]);
+    return handleLeaveRoom(request, runtimeEnv, m[1]);
   }
-  if (method === "POST" && path === "/api/matches/outcome") return handleRecordMatchOutcome(request, env);
+  if (method === "POST" && path === "/api/matches/outcome") return handleRecordMatchOutcome(request, runtimeEnv);
 
   // Inbox, Preferences, FCM Tokens
-  if (method === "GET" && path === "/api/inbox") return handleGetInbox(request, env);
-  if (method === "POST" && path === "/api/inbox/read-all") return handleInboxAction(request, env, "", "read_all");
+  if (method === "GET" && path === "/api/inbox") return handleGetInbox(request, runtimeEnv);
+  if (method === "POST" && path === "/api/inbox/read-all") return handleInboxAction(request, runtimeEnv, "", "read_all");
   if ((m = path.match(/^\/api\/inbox\/([^/]+)\/(read|cta)$/)) && method === "POST") {
-    return handleInboxAction(request, env, m[1], m[2]);
+    return handleInboxAction(request, runtimeEnv, m[1], m[2]);
   }
   if ((m = path.match(/^\/api\/inbox\/([^/]+)$/)) && method === "DELETE") {
-    return handleInboxAction(request, env, m[1], "delete");
+    return handleInboxAction(request, runtimeEnv, m[1], "delete");
   }
   if (path === "/api/preferences/notifications" && (method === "GET" || method === "PUT")) {
-    return handleNotificationPreferences(request, env);
+    return handleNotificationPreferences(request, runtimeEnv);
   }
   if (path === "/api/fcm-tokens" && (method === "POST" || method === "DELETE")) {
-    return handleFcmToken(request, env);
+    return handleFcmToken(request, runtimeEnv);
   }
 
   // Admin Console Routes
-  if (method === "GET" && path === "/api/admin/users") return handleAdminListUsers(request, env);
+  if (method === "GET" && path === "/api/admin/users") return handleAdminListUsers(request, runtimeEnv);
   if ((m = path.match(/^\/api\/admin\/users\/([^/]+)\/wallet$/)) && method === "POST") {
-    return handleAdminAdjustWallet(request, env, m[1]);
+    return handleAdminAdjustWallet(request, runtimeEnv, m[1]);
   }
   if ((m = path.match(/^\/api\/admin\/users\/([^/]+)\/moderate$/)) && method === "POST") {
-    return handleAdminModerateUser(request, env, m[1]);
+    return handleAdminModerateUser(request, runtimeEnv, m[1]);
   }
   if ((m = path.match(/^\/api\/admin\/users\/([^/]+)\/ban-history$/)) && method === "GET") {
-    return handleAdminDashboardQueries(request, env, "ban_history", m[1]);
+    return handleAdminDashboardQueries(request, runtimeEnv, "ban_history", m[1]);
   }
-  if (method === "POST" && path === "/api/admin/claims") return handleAdminGrantRole(request, env);
-  if ((method === "GET" || method === "PUT") && path === "/api/admin/settings") return handleAdminSettings(request, env);
-  if (method === "GET" && path === "/api/admin/logs") return handleAdminDashboardQueries(request, env, "logs");
-  if (method === "GET" && path === "/api/admin/matches") return handleAdminDashboardQueries(request, env, "matches");
-  if (method === "GET" && path === "/api/admin/rooms") return handleAdminDashboardQueries(request, env, "rooms");
+  if (method === "POST" && path === "/api/admin/claims") return handleAdminGrantRole(request, runtimeEnv);
+  if ((method === "GET" || method === "PUT") && path === "/api/admin/settings") return handleAdminSettings(request, runtimeEnv);
+  if (method === "GET" && path === "/api/admin/logs") return handleAdminDashboardQueries(request, runtimeEnv, "logs");
+  if (method === "GET" && path === "/api/admin/matches") return handleAdminDashboardQueries(request, runtimeEnv, "matches");
+  if (method === "GET" && path === "/api/admin/rooms") return handleAdminDashboardQueries(request, runtimeEnv, "rooms");
   if ((m = path.match(/^\/api\/admin\/rooms\/([^/]+)\/cancel$/)) && method === "POST") {
-    return handleAdminDashboardQueries(request, env, "cancel_room", m[1]);
+    return handleAdminDashboardQueries(request, runtimeEnv, "cancel_room", m[1]);
   }
-  if (method === "GET" && path === "/api/admin/reports") return handleAdminDashboardQueries(request, env, "reports");
+  if (method === "GET" && path === "/api/admin/reports") return handleAdminDashboardQueries(request, runtimeEnv, "reports");
   if ((m = path.match(/^\/api\/admin\/reports\/([^/]+)\/resolve$/)) && method === "POST") {
-    return handleAdminDashboardQueries(request, env, "resolve_report", m[1]);
+    return handleAdminDashboardQueries(request, runtimeEnv, "resolve_report", m[1]);
   }
-  if (method === "POST" && path === "/api/admin/tournaments") return handleAdminTournaments(request, env);
+  if (method === "POST" && path === "/api/admin/tournaments") return handleAdminTournaments(request, runtimeEnv);
   if ((m = path.match(/^\/api\/admin\/tournaments\/([^/]+)$/)) && method === "PUT") {
-    return handleAdminTournaments(request, env, m[1]);
+    return handleAdminTournaments(request, runtimeEnv, m[1]);
   }
   if ((m = path.match(/^\/api\/admin\/dice\/([^/]+)$/)) && method === "PUT") {
-    return handleAdminDice(request, env, m[1]);
+    return handleAdminDice(request, runtimeEnv, m[1]);
   }
   if (path === "/api/admin/campaigns" && (method === "GET" || method === "POST")) {
-    return handleAdminCampaigns(request, env);
+    return handleAdminCampaigns(request, runtimeEnv);
   }
   if ((m = path.match(/^\/api\/admin\/campaigns\/([^/]+)\/(engagements|cancel|dispatch)$/)) && (method === "GET" || method === "POST")) {
-    return handleAdminCampaigns(request, env, m[1], m[2]);
+    return handleAdminCampaigns(request, runtimeEnv, m[1], m[2]);
   }
 
   throw new HttpError(404, `Route not found: ${method} ${path}`);
@@ -2839,14 +3117,15 @@ export default {
   },
 
   async scheduled(_event, env) {
+    const db = requireDatabase(env);
     const now = Date.now();
-    const due = await env.DB.prepare(
+    const due = await db.prepare(
       "SELECT campaign_id FROM notification_campaigns WHERE status = 'SCHEDULED' AND scheduled_at_epoch_ms <= ? LIMIT 20"
     )
       .bind(now)
       .all();
     for (const row of due.results || []) {
-      await dispatchCampaignNow(env.DB, row.campaign_id);
+      await dispatchCampaignNow(db, row.campaign_id);
     }
   },
 };
@@ -2858,4 +3137,5 @@ export {
   verifyJwt,
   computeRoyalGems,
   derEcdsaToP1363,
+  resolveDatabaseBinding,
 };
