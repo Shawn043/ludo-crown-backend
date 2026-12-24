@@ -16,10 +16,225 @@
 
 const DEFAULT_BOOTSTRAP_ADMIN = "mdm683535@gmail.com";
 const DEFAULT_FIREBASE_PROJECT_ID = "gen-lang-client-0983345246";
-const MAX_COINS = 10_000_000;
+const MAX_COINS = 10_000_000_000;
 const MAX_GEMS = 10_000_000;
 const MAX_ADMIN_COIN_DELTA = 1_000_000;
 const MAX_ADMIN_GEM_DELTA = 100_000;
+
+// Single canonical Level & XP constants matching Android ProfileComponents.kt
+const XP_PER_WIN = 40;
+const XP_PER_GAME = 15;
+const XP_PER_LEVEL = 180;
+
+const MAX_ENTRY_FEE_LIMIT = 100_000;
+
+const EXACT_ENTRY_FEE_REWARDS = Object.freeze({
+  500: Object.freeze({ winnerReward: 950, platformFee: 50 }),
+  1_000: Object.freeze({ winnerReward: 1_900, platformFee: 100 }),
+  5_000: Object.freeze({ winnerReward: 9_500, platformFee: 500 }),
+  10_000: Object.freeze({ winnerReward: 19_000, platformFee: 1_000 }),
+  50_000: Object.freeze({ winnerReward: 95_000, platformFee: 5_000 }),
+  100_000: Object.freeze({ winnerReward: 190_000, platformFee: 10_000 }),
+});
+
+// 4-player zero-fee rank rewards (1st=70%, 2nd=15%, 3rd=10%, 4th=5% of 4*entryFee)
+const EXACT_4P_RANK_REWARDS = Object.freeze({
+  500: Object.freeze([1_400, 300, 200, 100]),
+  1_000: Object.freeze([2_800, 600, 400, 200]),
+  5_000: Object.freeze([14_000, 3_000, 2_000, 1_000]),
+  10_000: Object.freeze([28_000, 6_000, 4_000, 2_000]),
+  50_000: Object.freeze([140_000, 30_000, 20_000, 10_000]),
+  100_000: Object.freeze([280_000, 60_000, 40_000, 20_000]),
+});
+
+const ALLOWED_ENTRY_FEES_SET = new Set([500, 1_000, 5_000, 10_000, 50_000, 100_000]);
+
+function normalize4PShares(raw) {
+  const arr = Array.isArray(raw) ? raw.map((v) => Number(v || 0)) : [];
+  const isLegacy =
+    (arr.length === 4 && arr[0] === 60 && arr[1] === 30 && arr[2] === 10 && arr[3] === 0) ||
+    (arr.length === 4 && arr[0] === 55 && arr[1] === 30 && arr[2] === 15 && arr[3] === 0);
+  if (arr.length === 4 && !isLegacy && arr.reduce((a, b) => a + b, 0) === 100) {
+    return arr;
+  }
+  return [70, 15, 10, 5];
+}
+
+// Authoritative 6 Entry Fee Tiers: first 4 always unlocked; 2 locked at Levels 5 and 8
+const DEFAULT_ENTRY_FEE_TIERS = Object.freeze([
+  { tierId: "tier_lvl_1", requiredLevel: 1, entryFee: 500, winnerReward: 950, platformFee: 50, platformFeePercent: 5, winnerRewardPercent: 95, enabled: 1, sortOrder: 1 },
+  { tierId: "tier_lvl_2", requiredLevel: 1, entryFee: 1_000, winnerReward: 1_900, platformFee: 100, platformFeePercent: 5, winnerRewardPercent: 95, enabled: 1, sortOrder: 2 },
+  { tierId: "tier_lvl_3", requiredLevel: 1, entryFee: 5_000, winnerReward: 9_500, platformFee: 500, platformFeePercent: 5, winnerRewardPercent: 95, enabled: 1, sortOrder: 3 },
+  { tierId: "tier_lvl_4", requiredLevel: 1, entryFee: 10_000, winnerReward: 19_000, platformFee: 1_000, platformFeePercent: 5, winnerRewardPercent: 95, enabled: 1, sortOrder: 4 },
+  { tierId: "tier_lvl_5", requiredLevel: 5, entryFee: 50_000, winnerReward: 95_000, platformFee: 5_000, platformFeePercent: 5, winnerRewardPercent: 95, enabled: 1, sortOrder: 5 },
+  { tierId: "tier_lvl_6", requiredLevel: 8, entryFee: 100_000, winnerReward: 190_000, platformFee: 10_000, platformFeePercent: 5, winnerRewardPercent: 95, enabled: 1, sortOrder: 6 },
+]);
+
+function computePlayerLevelProgress(userRow) {
+  const wins = Math.max(0, Math.trunc(Number(userRow?.wins || 0)));
+  const losses = Math.max(0, Math.trunc(Number(userRow?.losses || 0)));
+  const gamesPlayed = Math.max(0, Math.trunc(Number(userRow?.games_played || 0)));
+  const totalPlayed = Math.max(gamesPlayed, wins + losses);
+  const totalXp = wins * XP_PER_WIN + totalPlayed * XP_PER_GAME;
+  const level = 1 + Math.floor(totalXp / XP_PER_LEVEL);
+  const xpInLevel = totalXp % XP_PER_LEVEL;
+  return {
+    level,
+    totalXp,
+    xpInLevel,
+    xpForNextLevel: XP_PER_LEVEL,
+    progressFraction: Math.min(1, Math.max(0, xpInLevel / XP_PER_LEVEL)),
+  };
+}
+
+function serializeEntryFeeTier(row, playerLevel = null, playerCoins = null) {
+  if (!row) return null;
+  const entryFee = Number(row.entry_fee ?? row.entryFee ?? 0);
+  const platformFeePercent = Number(row.platform_fee_percent ?? row.platformFeePercent ?? 5);
+  const winnerRewardPercent = Number(row.winner_reward_percent ?? row.winnerRewardPercent ?? (100 - platformFeePercent));
+  const totalPot2P = entryFee * 2;
+  const exactSpec = EXACT_ENTRY_FEE_REWARDS[entryFee] || null;
+  const platformFee = exactSpec
+    ? exactSpec.platformFee
+    : Number(row.platform_fee ?? row.platformFee ?? Math.floor((totalPot2P * platformFeePercent) / 100));
+  const winnerReward = exactSpec
+    ? exactSpec.winnerReward
+    : Number(row.winner_reward ?? row.winnerReward ?? (totalPot2P - platformFee));
+  const requiredLevel = Number(row.required_level ?? row.requiredLevel ?? 1);
+  const enabled = Number(row.enabled ?? 1) === 1;
+  const exact4P = EXACT_4P_RANK_REWARDS[entryFee] || null;
+  const rankRewards4P = exact4P
+    ? [...exact4P]
+    : [70, 15, 10, 5].map((pct) => Math.floor((entryFee * 4 * pct) / 100));
+  const out = {
+    tierId: row.tier_id ?? row.tierId,
+    requiredLevel,
+    entryFee,
+    winnerReward,
+    platformFee,
+    platformFeePercent,
+    winnerRewardPercent,
+    totalPot2P,
+    rankRewards4P,
+    enabled,
+    sortOrder: Number(row.sort_order ?? row.sortOrder ?? 0),
+    updatedBy: row.updated_by ?? row.updatedBy ?? "system",
+    updatedAt: Number(row.updated_at ?? row.updatedAt ?? 0),
+  };
+  if (playerLevel !== null) {
+    out.unlocked = enabled && playerLevel >= requiredLevel;
+  }
+  if (playerCoins !== null) {
+    out.affordable = playerCoins >= entryFee;
+  }
+  return out;
+}
+
+const entryFeeSchemaReadyByDb = new WeakSet();
+
+async function ensureEntryFeeSchema(db) {
+  if (!db || entryFeeSchemaReadyByDb.has(db)) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS entry_fee_tiers (
+        tier_id TEXT PRIMARY KEY,
+        required_level INTEGER NOT NULL CHECK (required_level >= 1 AND required_level <= 100),
+        entry_fee INTEGER NOT NULL UNIQUE CHECK (entry_fee > 0 AND entry_fee <= 1000000000),
+        winner_reward INTEGER NOT NULL CHECK (winner_reward >= 0),
+        platform_fee INTEGER NOT NULL CHECK (platform_fee >= 0),
+        platform_fee_percent INTEGER NOT NULL DEFAULT 5 CHECK (platform_fee_percent >= 0 AND platform_fee_percent <= 50),
+        winner_reward_percent INTEGER NOT NULL DEFAULT 95 CHECK (winner_reward_percent >= 50 AND winner_reward_percent <= 100),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT NOT NULL DEFAULT 'system',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      "DELETE FROM entry_fee_tiers WHERE tier_id IN ('tier_lvl_7', 'tier_lvl_8', 'tier_lvl_9') OR entry_fee > ?"
+    )
+    .bind(MAX_ENTRY_FEE_LIMIT)
+    .run();
+  for (const t of DEFAULT_ENTRY_FEE_TIERS) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO entry_fee_tiers (
+          tier_id, required_level, entry_fee, winner_reward, platform_fee,
+          platform_fee_percent, winner_reward_percent, enabled, sort_order, updated_by, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'system', 0)`
+      )
+      .bind(
+        t.tierId,
+        t.requiredLevel,
+        t.entryFee,
+        t.winnerReward,
+        t.platformFee,
+        t.platformFeePercent,
+        t.winnerRewardPercent,
+        t.enabled,
+        t.sortOrder
+      )
+      .run();
+  }
+  try {
+    await db
+      .prepare(
+        "UPDATE game_settings SET rank_shares_4p_json = '[70,15,10,5]' WHERE rank_shares_4p_json IN ('[60,30,10,0]', '[55,30,15,0]')"
+      )
+      .run();
+  } catch {
+    // Ignore if game_settings table does not exist in isolated unit test mocks
+  }
+  try {
+    const info = await db.prepare("PRAGMA table_info(rooms)").all();
+    const cols = new Set((info.results || []).map((c) => c.name));
+    if (!cols.has("tier_id")) {
+      await db.prepare("ALTER TABLE rooms ADD COLUMN tier_id TEXT NOT NULL DEFAULT ''").run();
+    }
+    if (!cols.has("required_level")) {
+      await db.prepare("ALTER TABLE rooms ADD COLUMN required_level INTEGER NOT NULL DEFAULT 1").run();
+    }
+    if (!cols.has("platform_fee_amount")) {
+      await db.prepare("ALTER TABLE rooms ADD COLUMN platform_fee_amount INTEGER NOT NULL DEFAULT 0").run();
+    }
+  } catch {
+    // Ignore if legacy test mock or column already exists
+  }
+  entryFeeSchemaReadyByDb.add(db);
+}
+
+async function getEntryFeeTiers(db, { includeDisabled = false } = {}) {
+  await ensureEntryFeeSchema(db);
+  const sql = includeDisabled
+    ? "SELECT * FROM entry_fee_tiers ORDER BY sort_order ASC, required_level ASC, entry_fee ASC"
+    : "SELECT * FROM entry_fee_tiers WHERE enabled = 1 ORDER BY sort_order ASC, required_level ASC, entry_fee ASC";
+  const res = await db.prepare(sql).all();
+  return res.results || [];
+}
+
+async function resolveValidatedEntryFeeTier(db, { tierId = "", entryFee = null, requireEnabled = true } = {}) {
+  await ensureEntryFeeSchema(db);
+  const cleanTierId = String(tierId || "").trim();
+  let row = null;
+  if (cleanTierId) {
+    row = await db.prepare("SELECT * FROM entry_fee_tiers WHERE tier_id = ?").bind(cleanTierId).first();
+  } else if (entryFee !== null && entryFee !== undefined) {
+    const numFee = Number(entryFee);
+    if (!Number.isInteger(numFee) || numFee <= 0) {
+      throw new HttpError(400, "Custom or invalid Entry Fee is not allowed. Select a predefined tier.", "INVALID_ENTRY_FEE");
+    }
+    row = await db.prepare("SELECT * FROM entry_fee_tiers WHERE entry_fee = ?").bind(numFee).first();
+  }
+  if (!row) {
+    throw new HttpError(400, "Entry Fee does not match any predefined system tier.", "INVALID_ENTRY_FEE");
+  }
+  if (requireEnabled && Number(row.enabled) !== 1) {
+    throw new HttpError(403, "This Entry Fee tier is currently disabled.", "TIER_DISABLED");
+  }
+  return row;
+}
 
 // Exact parity with ShopCatalog.kt
 const IAP_CATALOG = Object.freeze({
@@ -39,9 +254,9 @@ const IAP_CATALOG = Object.freeze({
 
 // Exact parity with RewardEconomyConfig.kt & functions/index.js
 const AD_REWARD_CONFIG = Object.freeze({
-  FREE_COINS: { currency: "COINS", amount: 200, dailyLimit: 5, kind: "AD_COIN_REWARD", label: "Free Coins Ad" },
+  FREE_COINS: { currency: "COINS", amount: 200, dailyLimit: 4, kind: "AD_COIN_REWARD", label: "Free Coins Ad" },
   FREE_DIAMONDS: { currency: "DIAMONDS", amount: 3, dailyLimit: 5, kind: "AD_DIAMOND_REWARD", label: "Free Diamonds Ad" },
-  DEAL_COINS: { currency: "COINS", amount: 500, dailyLimit: 1, kind: "AD_DEAL_REWARD", label: "Daily Coin Deal Ad" },
+  DEAL_COINS: { currency: "COINS", amount: 500, dailyLimit: 1, kind: "AD_DEAL_REWARD", label: "Free Coins First Reward" },
   DEAL_DIAMONDS: { currency: "DIAMONDS", amount: 5, dailyLimit: 1, kind: "AD_DEAL_REWARD", label: "Daily Diamond Deal Ad" },
 });
 
@@ -78,6 +293,206 @@ const EVENT_REWARD_TABLE = Object.freeze({
   goal_win_3: { currency: "DIAMONDS", amount: 4 },
   goal_online_1: { currency: "COINS", amount: 200 },
 });
+
+const CLOUD_BOARD_THEMES = Object.freeze(["CLASSIC", "ROYAL_EMERALD", "MIDNIGHT_GOLD", "CANDY_POP"]);
+const CLOUD_TOKEN_STYLES = Object.freeze(["CLASSIC_PIN", "THUNDER_HAMMER", "NINJA_CREST", "CYBER_GUARDIAN"]);
+const CLOUD_PLAYER_COLORS = Object.freeze(["RED", "GREEN", "YELLOW", "BLUE"]);
+const CLOUD_FREE_AVATARS = Object.freeze([
+  "crown_gold",
+  "lion_king",
+  "knight_blue",
+  "dragon_red",
+  "hero_prince",
+  "hero_princess",
+  "hero_ninja",
+  "hero_astronaut",
+  "hero_girl",
+  "hero_mage",
+  "phoenix_gold",
+  "wizard_violet",
+]);
+
+const DEFAULT_AVATAR_CATALOG = Object.freeze([
+  { id: "crown_gold", label: "Royal Crown", category: "CLASSIC", sort: 1 },
+  { id: "lion_king", label: "Sovereign Lion", category: "CLASSIC", sort: 2 },
+  { id: "knight_blue", label: "Azure Knight", category: "CLASSIC", sort: 3 },
+  { id: "dragon_red", label: "Crimson Dragon", category: "CLASSIC", sort: 4 },
+  { id: "hero_prince", label: "Royal Prince", category: "HERO", sort: 5 },
+  { id: "hero_princess", label: "Royal Queen", category: "FEMALE", sort: 6 },
+  { id: "hero_ninja", label: "Shadow Ninja", category: "HERO", sort: 7 },
+  { id: "hero_astronaut", label: "Star Pilot", category: "HERO", sort: 8 },
+  { id: "hero_girl", label: "Lucky Star", category: "FEMALE", sort: 9 },
+  { id: "hero_mage", label: "Mystic Mage", category: "FEMALE", sort: 10 },
+  { id: "phoenix_gold", label: "Solar Phoenix", category: "CLASSIC", sort: 11 },
+  { id: "wizard_violet", label: "Arcane Sage", category: "HERO", sort: 12 },
+]);
+
+const DEFAULT_BOARD_CATALOG = Object.freeze([
+  { id: "CLASSIC", title: "Classic Royal", subtitle: "Crisp Ludo King white track & bright yards", sort: 1 },
+  { id: "ROYAL_EMERALD", title: "Nature Garden", subtitle: "Fresh mint track & botanical emerald frame", sort: 2 },
+  { id: "MIDNIGHT_GOLD", title: "Egyptian Gold", subtitle: "Warm sandstone track & pharaoh gold border", sort: 3 },
+  { id: "CANDY_POP", title: "Candy Pop", subtitle: "Soft pastel cream track & vivid arcade contrast", sort: 4 },
+]);
+
+const cloudSaveSchemaReadyByDb = new WeakSet();
+
+async function ensureCloudSaveSchema(db) {
+  if (!db || cloudSaveSchemaReadyByDb.has(db)) return;
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS avatar_catalog (
+        avatar_id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'CLASSIC',
+        currency TEXT NOT NULL DEFAULT 'FREE' CHECK (currency IN ('FREE', 'COINS', 'DIAMONDS')),
+        price INTEGER NOT NULL DEFAULT 0 CHECK (price >= 0),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        default_unlocked INTEGER NOT NULL DEFAULT 1 CHECK (default_unlocked IN (0, 1)),
+        sort_order INTEGER NOT NULL DEFAULT 0
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_avatar_inventory (
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        avatar_id TEXT NOT NULL,
+        currency_spent TEXT NOT NULL DEFAULT 'FREE' CHECK (currency_spent IN ('FREE', 'COINS', 'DIAMONDS')),
+        amount_spent INTEGER NOT NULL DEFAULT 0 CHECK (amount_spent >= 0),
+        acquired_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, avatar_id)
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS board_catalog (
+        board_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        subtitle TEXT NOT NULL DEFAULT '',
+        currency TEXT NOT NULL DEFAULT 'FREE' CHECK (currency IN ('FREE', 'COINS', 'DIAMONDS')),
+        price INTEGER NOT NULL DEFAULT 0 CHECK (price >= 0),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        default_unlocked INTEGER NOT NULL DEFAULT 1 CHECK (default_unlocked IN (0, 1)),
+        sort_order INTEGER NOT NULL DEFAULT 0
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_board_inventory (
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        board_id TEXT NOT NULL,
+        currency_spent TEXT NOT NULL DEFAULT 'FREE' CHECK (currency_spent IN ('FREE', 'COINS', 'DIAMONDS')),
+        amount_spent INTEGER NOT NULL DEFAULT 0 CHECK (amount_spent >= 0),
+        acquired_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, board_id)
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_cloud_saves (
+        user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+        selected_board_id TEXT NOT NULL DEFAULT 'CLASSIC',
+        selected_token_style TEXT NOT NULL DEFAULT 'CLASSIC_PIN',
+        preferred_color TEXT NOT NULL DEFAULT 'BLUE',
+        online_player_count INTEGER NOT NULL DEFAULT 4 CHECK (online_player_count >= 2 AND online_player_count <= 4),
+        online_entry_fee INTEGER NOT NULL DEFAULT 500 CHECK (online_entry_fee >= 1),
+        online_rule_variant TEXT NOT NULL DEFAULT 'CLASSIC',
+        daily_goals_epoch_day INTEGER NOT NULL DEFAULT 0,
+        rolls_today INTEGER NOT NULL DEFAULT 0 CHECK (rolls_today >= 0),
+        captures_today INTEGER NOT NULL DEFAULT 0 CHECK (captures_today >= 0),
+        matches_today INTEGER NOT NULL DEFAULT 0 CHECK (matches_today >= 0),
+        claimed_goal_ids_json TEXT NOT NULL DEFAULT '[]',
+        claimed_season_tiers_json TEXT NOT NULL DEFAULT '[]',
+        friend_user_ids_json TEXT NOT NULL DEFAULT '[]',
+        save_version INTEGER NOT NULL DEFAULT 1 CHECK (save_version >= 1),
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_settings (
+        user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+        master_sound_enabled INTEGER NOT NULL DEFAULT 1 CHECK (master_sound_enabled IN (0, 1)),
+        sound_enabled INTEGER NOT NULL DEFAULT 1 CHECK (sound_enabled IN (0, 1)),
+        music_enabled INTEGER NOT NULL DEFAULT 1 CHECK (music_enabled IN (0, 1)),
+        master_volume REAL NOT NULL DEFAULT 1.0,
+        sfx_volume REAL NOT NULL DEFAULT 1.0,
+        music_volume REAL NOT NULL DEFAULT 0.85,
+        preferred_reward_diamond INTEGER NOT NULL DEFAULT 0 CHECK (preferred_reward_diamond IN (0, 1)),
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS iap_purchases (
+        claim_key TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        product_id TEXT NOT NULL,
+        order_id TEXT NOT NULL DEFAULT '',
+        purchase_token_hash TEXT NOT NULL,
+        currency_granted TEXT NOT NULL CHECK (currency_granted IN ('COINS', 'DIAMONDS')),
+        amount_granted INTEGER NOT NULL CHECK (amount_granted > 0),
+        created_at INTEGER NOT NULL
+      )`
+    ),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_iap_purchases_user ON iap_purchases(user_id, created_at DESC)`),
+  ]);
+
+  const seedStmts = [];
+  for (const a of DEFAULT_AVATAR_CATALOG) {
+    seedStmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO avatar_catalog (avatar_id, label, category, currency, price, enabled, default_unlocked, sort_order)
+           VALUES (?, ?, ?, 'FREE', 0, 1, 1, ?)`
+        )
+        .bind(a.id, a.label, a.category, a.sort)
+    );
+  }
+  for (const b of DEFAULT_BOARD_CATALOG) {
+    seedStmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO board_catalog (board_id, title, subtitle, currency, price, enabled, default_unlocked, sort_order)
+           VALUES (?, ?, ?, 'FREE', 0, 1, 1, ?)`
+        )
+        .bind(b.id, b.title, b.subtitle, b.sort)
+    );
+  }
+  if (seedStmts.length > 0) {
+    await db.batch(seedStmts);
+  }
+  cloudSaveSchemaReadyByDb.add(db);
+}
+
+async function ensureUserCloudSaveRows(db, userId, now = Date.now()) {
+  await ensureCloudSaveSchema(db);
+  await db.batch([
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO user_cloud_saves (user_id, daily_goals_epoch_day, updated_at)
+         VALUES (?, ?, ?)`
+      )
+      .bind(userId, utcEpochDay(now), now),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO user_settings (user_id, updated_at)
+         VALUES (?, ?)`
+      )
+      .bind(userId, now),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO dice_inventory (user_id, dice_id, currency_spent, amount_spent, acquired_at)
+         VALUES (?, 'classic_white', 'FREE', 0, ?)`
+      )
+      .bind(userId, now),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO user_avatar_inventory (user_id, avatar_id, currency_spent, amount_spent, acquired_at)
+         VALUES (?, 'crown_gold', 'FREE', 0, ?)`
+      )
+      .bind(userId, now),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO user_board_inventory (user_id, board_id, currency_spent, amount_spent, acquired_at)
+         VALUES (?, 'CLASSIC', 'FREE', 0, ?)`
+      )
+      .bind(userId, now),
+  ]);
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -505,6 +920,15 @@ function serializeUser(row, walletRow = null) {
     losses: Number(row.losses),
     gamesPlayed: Number(row.games_played),
     winStreak: Number(row.win_streak),
+    ...(() => {
+      const lp = computePlayerLevelProgress(row);
+      return {
+        level: lp.level,
+        totalXp: lp.totalXp,
+        xpInLevel: lp.xpInLevel,
+        xpForNextLevel: lp.xpForNextLevel,
+      };
+    })(),
     banned: Number(row.banned) === 1,
     status: row.status,
     banReason: row.ban_reason,
@@ -575,6 +999,9 @@ function serializeRoom(row) {
     winnerName: row.winner_name,
     ruleVariant: row.rule_variant,
     commissionPercent: Number(row.commission_percent),
+    tierId: String(row.tier_id || ""),
+    requiredLevel: Number(row.required_level || 1),
+    platformFeeAmount: Number(row.platform_fee_amount || 0),
     finishedUids: JSON.parse(row.finished_uids_json || "[]"),
     forfeitedUids: JSON.parse(row.forfeited_uids_json || "[]"),
     payoutShares: JSON.parse(row.payout_shares_json || "[]"),
@@ -686,7 +1113,27 @@ async function requireAdmin(request, env) {
 // ---------------------------------------------------------------------------
 // CORE DATA HELPERS
 // ---------------------------------------------------------------------------
+const maintenanceSchemaReadyByDb = new WeakSet();
+
+async function ensureMaintenanceSettingsSchema(db) {
+  if (!db || maintenanceSchemaReadyByDb.has(db)) return;
+  try {
+    const info = await db.prepare("PRAGMA table_info(game_settings)").all();
+    const cols = new Set((info.results || []).map((c) => String(c.name || "").toLowerCase()));
+    if (cols.size > 0 && !cols.has("maintenance_estimated_minutes")) {
+      await db.prepare("ALTER TABLE game_settings ADD COLUMN maintenance_estimated_minutes INTEGER NOT NULL DEFAULT 150").run();
+    }
+    if (cols.size > 0 && !cols.has("maintenance_message")) {
+      await db.prepare("ALTER TABLE game_settings ADD COLUMN maintenance_message TEXT NOT NULL DEFAULT ''").run();
+    }
+  } catch {
+    // Ignore if legacy test mock or columns already exist
+  }
+  maintenanceSchemaReadyByDb.add(db);
+}
+
 async function getSettings(db) {
+  await ensureMaintenanceSettingsSchema(db);
   const row = await db
     .prepare("SELECT * FROM game_settings WHERE config_id = 'gameSettings'")
     .first();
@@ -696,11 +1143,13 @@ async function getSettings(db) {
     starting_coins: 500,
     daily_reward_coins: 150,
     win_reward_coins: 250,
-    entry_fee_default: 50,
+    entry_fee_default: 500,
     commission_percent: 5,
     rank_shares_3p_json: "[70,30,0]",
-    rank_shares_4p_json: "[60,30,10,0]",
+    rank_shares_4p_json: "[70,15,10,5]",
     maintenance_mode: 0,
+    maintenance_estimated_minutes: 150,
+    maintenance_message: "",
     updated_at: 0,
   };
 }
@@ -950,11 +1399,11 @@ async function applyAtomicEconomyUpdate(db, {
   }
   for (const stmt of extraStatements) batch.push(stmt);
 
-  await db.batch(batch);
+  const batchResults = await db.batch(batch);
 
   const freshUser = await db.prepare("SELECT * FROM users WHERE user_id = ?").bind(userId).first();
   const freshWallet = await db.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(userId).first();
-  return { user: freshUser, wallet: freshWallet };
+  return { user: freshUser, wallet: freshWallet, batchResults };
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +1755,41 @@ async function handleClaimEventReward(request, env) {
     claimType: isGoal ? "GOAL_REWARD" : "SEASON_REWARD",
   });
 
+  // Persist claimed season tiers / daily goals in user_cloud_saves for fast cross-device restore
+  try {
+    const now = Date.now();
+    await ensureUserCloudSaveRows(env.DB, auth.uid, now);
+    const saveRow = await env.DB.prepare("SELECT * FROM user_cloud_saves WHERE user_id = ?").bind(auth.uid).first();
+    const curDay = Number(saveRow?.daily_goals_epoch_day || 0);
+    if (isGoal) {
+      const existingGoals = curDay === today ? safeJsonParse(saveRow?.claimed_goal_ids_json, []) : [];
+      const cleanId = rewardKey.replace(/^goal_/, "");
+      const nextGoals = Array.from(new Set([...existingGoals.map(String), cleanId]));
+      await env.DB.prepare(
+        `UPDATE user_cloud_saves
+         SET daily_goals_epoch_day = ?, claimed_goal_ids_json = ?, save_version = save_version + 1, updated_at = ?
+         WHERE user_id = ?`
+      )
+        .bind(today, JSON.stringify(nextGoals), now, auth.uid)
+        .run();
+    } else {
+      const tierNum = Math.trunc(Number(rewardKey.replace("season28_tier_", "")));
+      if (tierNum > 0) {
+        const existingTiers = safeJsonParse(saveRow?.claimed_season_tiers_json, []).map(Number).filter((n) => n > 0);
+        const nextTiers = Array.from(new Set([...existingTiers, tierNum])).sort((a, b) => a - b);
+        await env.DB.prepare(
+          `UPDATE user_cloud_saves
+           SET claimed_season_tiers_json = ?, save_version = save_version + 1, updated_at = ?
+           WHERE user_id = ?`
+        )
+          .bind(JSON.stringify(nextTiers), now, auth.uid)
+          .run();
+      }
+    }
+  } catch (err) {
+    console.warn("Failed updating cloud save event arrays:", err?.message || err);
+  }
+
   await emitEventNotification(env, {
     userId: auth.uid,
     eventId: claimKey,
@@ -1411,8 +1895,11 @@ async function handleClaimAdReward(request, env) {
   const today = utcEpochDay();
   const extraUserSets = {};
   if (rewardType === "FREE_COINS") {
+    if (Number(auth.user.deal_coin_claim_epoch_day) < today) {
+      throw new HttpError(409, "Claim the 500 Coins reward first to unlock 200 Coins");
+    }
     const countToday = Number(auth.user.ad_coin_epoch_day) === today ? Number(auth.user.ad_coin_claims_today) : 0;
-    if (countToday >= cfg.dailyLimit) throw new HttpError(429, "Daily free coins ad limit reached (5/day)");
+    if (countToday >= cfg.dailyLimit) throw new HttpError(429, "All 4 Ã— 200 Coins rewards claimed today (4/day)");
     extraUserSets.ad_coin_epoch_day = today;
     extraUserSets.ad_coin_claims_today = countToday + 1;
   } else if (rewardType === "FREE_DIAMONDS") {
@@ -1511,6 +1998,13 @@ async function handleIapFulfill(request, env) {
     );
   }
 
+  await ensureCloudSaveSchema(env.DB);
+  const now = Date.now();
+  const iapStmt = env.DB.prepare(
+    `INSERT OR IGNORE INTO iap_purchases (claim_key, user_id, product_id, order_id, purchase_token_hash, currency_granted, amount_granted, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(claimKey, auth.uid, productId, orderId, tokenHash, pack.type, pack.amount, now);
+
   const result = await applyAtomicEconomyUpdate(env.DB, {
     userId: auth.uid,
     coinDelta: pack.type === "COINS" ? pack.amount : 0,
@@ -1523,6 +2017,7 @@ async function handleIapFulfill(request, env) {
     referenceId: orderId || productId,
     claimKey,
     claimType: "IAP",
+    extraStatements: [iapStmt],
   });
 
   await emitEventNotification(env, {
@@ -1559,6 +2054,8 @@ async function handleGetDiceCatalog(request, env) {
   const auth = await requireAuth(request, env);
   const catalogRows = await env.DB.prepare("SELECT * FROM dice_catalog ORDER BY sort_order ASC, dice_id ASC").all();
   const invRows = await env.DB.prepare("SELECT * FROM dice_inventory WHERE user_id = ?").bind(auth.uid).all();
+  const invList = invRows.results || [];
+  const ownedDiceIds = Array.from(new Set(["classic_white", ...invList.map((i) => i.dice_id)]));
   return jsonResponse(
     {
       catalog: (catalogRows.results || []).map((r) => ({
@@ -1581,13 +2078,14 @@ async function handleGetDiceCatalog(request, env) {
         pipHex: r.pip_hex,
         updatedAt: Number(r.updated_at),
       })),
-      inventory: (invRows.results || []).map((i) => ({
+      inventory: invList.map((i) => ({
         userId: i.user_id,
         diceId: i.dice_id,
         currencySpent: i.currency_spent,
         amountSpent: Number(i.amount_spent),
         acquiredAt: Number(i.acquired_at),
       })),
+      ownedDiceIds,
       equippedDiceId: auth.user.equipped_dice_id,
     },
     200,
@@ -1678,6 +2176,637 @@ async function handleEquipDice(request, env, unequip = false) {
     .bind(targetDice, Date.now(), auth.uid)
     .run();
   return jsonResponse({ equippedDiceId: targetDice }, 200, request, env);
+}
+
+// 4B. COMPLETE CLOUD SAVE SYSTEM (INVENTORY, SELECTIONS, SETTINGS, PROGRESS, IAP & RESTORE)
+function safeJsonParse(raw, fallback = []) {
+  if (!raw || typeof raw !== "string") return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function rejectCloudSaveTampering(body) {
+  const forbidden = [
+    "coins",
+    "diamonds",
+    "gems",
+    "royalGems",
+    "bonusGems",
+    "spentGems",
+    "wins",
+    "losses",
+    "gamesPlayed",
+    "level",
+    "totalXp",
+    "banned",
+    "status",
+    "role",
+    "isAdmin",
+    "ownedDiceIds",
+    "unlockedAvatarIds",
+    "unlockedBoardIds",
+  ];
+  for (const field of forbidden) {
+    if (field in body) {
+      throw new HttpError(403, `Forbidden server-authoritative field: ${field}`, "FORBIDDEN_FIELD");
+    }
+  }
+}
+
+function clampVolume(value, fallback = 1.0) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(0, Math.min(1, n)) * 1000) / 1000;
+}
+
+async function handleGetCloudSave(request, env) {
+  const auth = await requireAuth(request, env);
+  const now = Date.now();
+  const today = utcEpochDay(now);
+  await ensureUserCloudSaveRows(env.DB, auth.uid, now);
+
+  const [
+    wallet,
+    cloudSave,
+    settings,
+    diceRows,
+    avatarRows,
+    boardRows,
+    iapRows,
+    txRows,
+    matchRows,
+    rewardClaimRows,
+  ] = await Promise.all([
+    env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first(),
+    env.DB.prepare("SELECT * FROM user_cloud_saves WHERE user_id = ?").bind(auth.uid).first(),
+    env.DB.prepare("SELECT * FROM user_settings WHERE user_id = ?").bind(auth.uid).first(),
+    env.DB.prepare("SELECT dice_id FROM dice_inventory WHERE user_id = ?").bind(auth.uid).all(),
+    env.DB.prepare("SELECT avatar_id FROM user_avatar_inventory WHERE user_id = ?").bind(auth.uid).all(),
+    env.DB.prepare("SELECT board_id FROM user_board_inventory WHERE user_id = ?").bind(auth.uid).all(),
+    env.DB.prepare("SELECT * FROM iap_purchases WHERE user_id = ? ORDER BY created_at DESC LIMIT 50").bind(auth.uid).all(),
+    env.DB.prepare("SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 50").bind(auth.uid).all(),
+    env.DB.prepare("SELECT * FROM user_match_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 30").bind(auth.uid).all(),
+    env.DB.prepare("SELECT claim_key, claim_type FROM reward_claims WHERE user_id = ? AND claim_type IN ('SEASON_REWARD', 'GOAL_REWARD')").bind(auth.uid).all(),
+  ]);
+
+  const ownedDiceIds = Array.from(new Set(["classic_white", ...(diceRows.results || []).map((r) => r.dice_id)]));
+  const unlockedAvatarIds = Array.from(
+    new Set([...CLOUD_FREE_AVATARS, ...(avatarRows.results || []).map((r) => r.avatar_id)])
+  );
+  const unlockedBoardIds = Array.from(
+    new Set([...CLOUD_BOARD_THEMES, ...(boardRows.results || []).map((r) => r.board_id)])
+  );
+
+  // Merge stored season tiers and today's daily goal claims with immutable reward_claims ledger
+  const savedDay = Number(cloudSave?.daily_goals_epoch_day || 0);
+  const seasonSet = new Set(safeJsonParse(cloudSave?.claimed_season_tiers_json, []).map(Number).filter((n) => n > 0));
+  const goalSet = new Set(
+    (savedDay === today ? safeJsonParse(cloudSave?.claimed_goal_ids_json, []) : []).map((s) =>
+      String(s).replace(/^goal_/, "")
+    )
+  );
+  for (const rc of rewardClaimRows.results || []) {
+    const key = String(rc.claim_key || "");
+    if (rc.claim_type === "SEASON_REWARD") {
+      const m = key.match(/^season28_tier_(\d+)_/);
+      if (m) seasonSet.add(Number(m[1]));
+    } else if (rc.claim_type === "GOAL_REWARD") {
+      const suffix = `_${today}_${auth.uid}`;
+      if (key.endsWith(suffix)) {
+        const rewardKey = key.slice(0, key.length - suffix.length);
+        goalSet.add(rewardKey.replace(/^goal_/, ""));
+      }
+    }
+  }
+
+  return jsonResponse(
+    {
+      uid: auth.uid,
+      serverTimeMs: now,
+      user: serializeUser(auth.user, wallet),
+      wallet: serializeWallet(wallet, auth.user),
+      levelProgress: computePlayerLevelProgress(auth.user),
+      inventory: {
+        equippedDiceId: auth.user.equipped_dice_id || "classic_white",
+        ownedDiceIds,
+        unlockedAvatarIds,
+        unlockedBoardIds,
+        unlockedTokenStyles: [...CLOUD_TOKEN_STYLES],
+      },
+      selections: {
+        equippedDiceId: auth.user.equipped_dice_id || "classic_white",
+        avatarId: auth.user.avatar_id || "crown_gold",
+        selectedBoardId: cloudSave?.selected_board_id || "CLASSIC",
+        selectedTokenStyle: cloudSave?.selected_token_style || "CLASSIC_PIN",
+        preferredColor: cloudSave?.preferred_color || "BLUE",
+      },
+      settings: {
+        masterSoundEnabled: settings ? Number(settings.master_sound_enabled) === 1 : true,
+        soundEnabled: settings ? Number(settings.sound_enabled) === 1 : true,
+        musicEnabled: settings ? Number(settings.music_enabled) === 1 : true,
+        masterVolume: settings ? Number(settings.master_volume) : 1.0,
+        sfxVolume: settings ? Number(settings.sfx_volume) : 1.0,
+        musicVolume: settings ? Number(settings.music_volume) : 0.85,
+        preferredRewardDiamond: settings ? Number(settings.preferred_reward_diamond) === 1 : false,
+      },
+      progress: {
+        dailyGoalsEpochDay: savedDay >= today ? savedDay : today,
+        rollsToday: savedDay === today ? Number(cloudSave?.rolls_today || 0) : 0,
+        capturesToday: savedDay === today ? Number(cloudSave?.captures_today || 0) : 0,
+        matchesToday: savedDay === today ? Number(cloudSave?.matches_today || 0) : 0,
+        claimedGoalIds: Array.from(goalSet),
+        claimedSeasonTiers: Array.from(seasonSet).sort((a, b) => a - b),
+        friendUserIds: safeJsonParse(cloudSave?.friend_user_ids_json, []).map(String),
+        onlinePlayerCount: Number(cloudSave?.online_player_count || 4),
+        onlineEntryFee: Number(cloudSave?.online_entry_fee || 500),
+        onlineRuleVariant: cloudSave?.online_rule_variant || "CLASSIC",
+        saveVersion: Number(cloudSave?.save_version || 1),
+        updatedAt: Number(cloudSave?.updated_at || auth.user.updated_at),
+      },
+      iapPurchases: (iapRows.results || []).map((r) => ({
+        claimKey: r.claim_key,
+        productId: r.product_id,
+        orderId: r.order_id,
+        currencyGranted: r.currency_granted,
+        amountGranted: Number(r.amount_granted),
+        createdAt: Number(r.created_at),
+      })),
+      transactions: txRows.results || [],
+      matches: matchRows.results || [],
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleUpdateCloudSettings(request, env) {
+  const auth = await requireAuth(request, env);
+  assertNotRestricted(auth.user);
+  const body = await readJsonBody(request);
+  rejectCloudSaveTampering(body);
+
+  const now = Date.now();
+  await ensureUserCloudSaveRows(env.DB, auth.uid, now);
+  const cur = await env.DB.prepare("SELECT * FROM user_settings WHERE user_id = ?").bind(auth.uid).first();
+
+  const masterSoundEnabled = "masterSoundEnabled" in body ? Boolean(body.masterSoundEnabled) : Number(cur?.master_sound_enabled ?? 1) === 1;
+  const soundEnabled = "soundEnabled" in body ? Boolean(body.soundEnabled) : Number(cur?.sound_enabled ?? 1) === 1;
+  const musicEnabled = "musicEnabled" in body ? Boolean(body.musicEnabled) : Number(cur?.music_enabled ?? 1) === 1;
+  const masterVolume = clampVolume("masterVolume" in body ? body.masterVolume : cur?.master_volume ?? 1.0, 1.0);
+  const sfxVolume = clampVolume("sfxVolume" in body ? body.sfxVolume : cur?.sfx_volume ?? 1.0, 1.0);
+  const musicVolume = clampVolume("musicVolume" in body ? body.musicVolume : cur?.music_volume ?? 0.85, 0.85);
+  const preferredRewardDiamond = "preferredRewardDiamond" in body
+    ? Boolean(body.preferredRewardDiamond)
+    : Number(cur?.preferred_reward_diamond ?? 0) === 1;
+
+  await env.DB.prepare(
+    `INSERT INTO user_settings (
+       user_id, master_sound_enabled, sound_enabled, music_enabled,
+       master_volume, sfx_volume, music_volume, preferred_reward_diamond, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       master_sound_enabled = excluded.master_sound_enabled,
+       sound_enabled = excluded.sound_enabled,
+       music_enabled = excluded.music_enabled,
+       master_volume = excluded.master_volume,
+       sfx_volume = excluded.sfx_volume,
+       music_volume = excluded.music_volume,
+       preferred_reward_diamond = excluded.preferred_reward_diamond,
+       updated_at = excluded.updated_at`
+  )
+    .bind(
+      auth.uid,
+      masterSoundEnabled ? 1 : 0,
+      soundEnabled ? 1 : 0,
+      musicEnabled ? 1 : 0,
+      masterVolume,
+      sfxVolume,
+      musicVolume,
+      preferredRewardDiamond ? 1 : 0,
+      now
+    )
+    .run();
+
+  return jsonResponse(
+    {
+      saved: true,
+      settings: {
+        masterSoundEnabled,
+        soundEnabled,
+        musicEnabled,
+        masterVolume,
+        sfxVolume,
+        musicVolume,
+        preferredRewardDiamond,
+      },
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleUpdateCloudSelection(request, env) {
+  const auth = await requireAuth(request, env);
+  assertNotRestricted(auth.user);
+  const body = await readJsonBody(request);
+  rejectCloudSaveTampering(body);
+
+  const now = Date.now();
+  await ensureUserCloudSaveRows(env.DB, auth.uid, now);
+  const cur = await env.DB.prepare("SELECT * FROM user_cloud_saves WHERE user_id = ?").bind(auth.uid).first();
+
+  let selectedBoard = null;
+  if ("selectedBoardId" in body) {
+    selectedBoard = String(body.selectedBoardId || "").trim().toUpperCase();
+    if (!CLOUD_BOARD_THEMES.includes(selectedBoard)) {
+      throw new HttpError(400, "Invalid board theme.", "INVALID_BOARD");
+    }
+    const boardCatalog = await env.DB.prepare("SELECT default_unlocked FROM board_catalog WHERE board_id = ?").bind(selectedBoard).first();
+    const boardOwned = await env.DB.prepare("SELECT board_id FROM user_board_inventory WHERE user_id = ? AND board_id = ?")
+      .bind(auth.uid, selectedBoard)
+      .first();
+    if (!boardOwned && Number(boardCatalog?.default_unlocked ?? 0) !== 1) {
+      throw new HttpError(403, "Board theme is locked.", "BOARD_LOCKED");
+    }
+  }
+
+  let selectedToken = null;
+  if ("selectedTokenStyle" in body) {
+    selectedToken = String(body.selectedTokenStyle || "").trim().toUpperCase();
+    if (!CLOUD_TOKEN_STYLES.includes(selectedToken)) {
+      throw new HttpError(400, "Invalid token style.", "INVALID_TOKEN_STYLE");
+    }
+  }
+
+  let preferredColor = null;
+  if ("preferredColor" in body) {
+    preferredColor = String(body.preferredColor || "").trim().toUpperCase();
+    if (!CLOUD_PLAYER_COLORS.includes(preferredColor)) {
+      throw new HttpError(400, "Invalid player color.", "INVALID_COLOR");
+    }
+  }
+
+  let avatarId = null;
+  if ("avatarId" in body) {
+    avatarId = String(body.avatarId || "").trim().slice(0, 40);
+    if (!avatarId) throw new HttpError(400, "avatarId cannot be blank");
+    const avatarOwned = await env.DB.prepare("SELECT avatar_id FROM user_avatar_inventory WHERE user_id = ? AND avatar_id = ?")
+      .bind(auth.uid, avatarId)
+      .first();
+    if (!avatarOwned && !CLOUD_FREE_AVATARS.includes(avatarId)) {
+      throw new HttpError(403, "Avatar is locked.", "AVATAR_LOCKED");
+    }
+  }
+
+  let equippedDiceId = null;
+  if ("equippedDiceId" in body) {
+    equippedDiceId = String(body.equippedDiceId || "").trim();
+    if (!equippedDiceId) throw new HttpError(400, "equippedDiceId cannot be blank");
+    if (equippedDiceId !== "classic_white") {
+      const diceOwned = await env.DB.prepare("SELECT dice_id FROM dice_inventory WHERE user_id = ? AND dice_id = ?")
+        .bind(auth.uid, equippedDiceId)
+        .first();
+      if (!diceOwned) {
+        throw new HttpError(403, "Dice skin not owned.", "DICE_NOT_OWNED");
+      }
+    }
+  }
+
+  const nextBoard = selectedBoard ?? cur?.selected_board_id ?? "CLASSIC";
+  const nextToken = selectedToken ?? cur?.selected_token_style ?? "CLASSIC_PIN";
+  const nextColor = preferredColor ?? cur?.preferred_color ?? "BLUE";
+  const nextCount = "onlinePlayerCount" in body
+    ? clamp(body.onlinePlayerCount, 2, 4)
+    : Number(cur?.online_player_count ?? 4);
+  const nextFee = "onlineEntryFee" in body
+    ? clamp(body.onlineEntryFee, 1, 1_000_000_000)
+    : Number(cur?.online_entry_fee ?? 500);
+  const nextVariant = "onlineRuleVariant" in body
+    ? String(body.onlineRuleVariant || "CLASSIC").trim().toUpperCase().slice(0, 32) || "CLASSIC"
+    : String(cur?.online_rule_variant || "CLASSIC");
+
+  const stmts = [
+    env.DB.prepare(
+      `UPDATE user_cloud_saves
+       SET selected_board_id = ?, selected_token_style = ?, preferred_color = ?,
+           online_player_count = ?, online_entry_fee = ?, online_rule_variant = ?,
+           save_version = save_version + 1, updated_at = ?
+       WHERE user_id = ?`
+    ).bind(nextBoard, nextToken, nextColor, nextCount, nextFee, nextVariant, now, auth.uid),
+  ];
+
+  const finalAvatar = avatarId ?? auth.user.avatar_id ?? "crown_gold";
+  const finalDice = equippedDiceId ?? auth.user.equipped_dice_id ?? "classic_white";
+  if (avatarId !== null || equippedDiceId !== null) {
+    stmts.push(
+      env.DB.prepare("UPDATE users SET avatar_id = ?, equipped_dice_id = ?, updated_at = ? WHERE user_id = ?")
+        .bind(finalAvatar, finalDice, now, auth.uid)
+    );
+    stmts.push(
+      env.DB.prepare("UPDATE leaderboard SET avatar_id = ?, updated_at = ? WHERE user_id = ?")
+        .bind(finalAvatar, now, auth.uid)
+    );
+  }
+  await env.DB.batch(stmts);
+
+  return jsonResponse(
+    {
+      saved: true,
+      selections: {
+        equippedDiceId: finalDice,
+        avatarId: finalAvatar,
+        selectedBoardId: nextBoard,
+        selectedTokenStyle: nextToken,
+        preferredColor: nextColor,
+        onlinePlayerCount: nextCount,
+        onlineEntryFee: nextFee,
+        onlineRuleVariant: nextVariant,
+      },
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleUpdateCloudProgress(request, env) {
+  const auth = await requireAuth(request, env);
+  assertNotRestricted(auth.user);
+  const body = await readJsonBody(request);
+  rejectCloudSaveTampering(body);
+
+  const now = Date.now();
+  const today = utcEpochDay(now);
+  await ensureUserCloudSaveRows(env.DB, auth.uid, now);
+  const cur = await env.DB.prepare("SELECT * FROM user_cloud_saves WHERE user_id = ?").bind(auth.uid).first();
+
+  let reqDay = Number(body.dailyGoalsEpochDay ?? today);
+  if (!Number.isFinite(reqDay) || reqDay > today + 1) reqDay = today;
+  reqDay = Math.trunc(reqDay);
+  const curDay = Number(cur?.daily_goals_epoch_day || 0);
+
+  const incomingRolls = clamp(body.rollsToday ?? 0, 0, 10_000);
+  const incomingCaptures = clamp(body.capturesToday ?? 0, 0, 5_000);
+  const incomingMatches = clamp(body.matchesToday ?? 0, 0, 1_000);
+
+  let finalDay = curDay;
+  let finalRolls = Number(cur?.rolls_today || 0);
+  let finalCaptures = Number(cur?.captures_today || 0);
+  let finalMatches = Number(cur?.matches_today || 0);
+
+  if (reqDay > curDay) {
+    finalDay = reqDay;
+    finalRolls = incomingRolls;
+    finalCaptures = incomingCaptures;
+    finalMatches = incomingMatches;
+  } else if (reqDay === curDay) {
+    finalDay = curDay;
+    finalRolls = Math.max(finalRolls, incomingRolls);
+    finalCaptures = Math.max(finalCaptures, incomingCaptures);
+    finalMatches = Math.max(finalMatches, incomingMatches);
+  }
+
+  const existingFriends = safeJsonParse(cur?.friend_user_ids_json, []).map(String);
+  const finalFriends = Array.isArray(body.friendUserIds)
+    ? Array.from(new Set(body.friendUserIds.map((v) => String(v || "").trim()).filter(Boolean))).slice(0, 200)
+    : existingFriends;
+
+  await env.DB.prepare(
+    `UPDATE user_cloud_saves
+     SET daily_goals_epoch_day = ?, rolls_today = ?, captures_today = ?, matches_today = ?,
+         friend_user_ids_json = ?, save_version = save_version + 1, updated_at = ?
+     WHERE user_id = ?`
+  )
+    .bind(finalDay, finalRolls, finalCaptures, finalMatches, JSON.stringify(finalFriends), now, auth.uid)
+    .run();
+
+  const saved = await env.DB.prepare("SELECT * FROM user_cloud_saves WHERE user_id = ?").bind(auth.uid).first();
+  return jsonResponse(
+    {
+      saved: true,
+      progress: {
+        dailyGoalsEpochDay: Number(saved.daily_goals_epoch_day),
+        rollsToday: Number(saved.rolls_today),
+        capturesToday: Number(saved.captures_today),
+        matchesToday: Number(saved.matches_today),
+        friendUserIds: safeJsonParse(saved.friend_user_ids_json, []).map(String),
+        saveVersion: Number(saved.save_version),
+        updatedAt: Number(saved.updated_at),
+      },
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleUnlockAvatar(request, env) {
+  const auth = await requireAuth(request, env);
+  assertNotRestricted(auth.user);
+  const body = await readJsonBody(request);
+  const avatarId = String(body.avatarId || "").trim().slice(0, 40);
+  const equip = Boolean(body.equip);
+  if (!avatarId) throw new HttpError(400, "avatarId is required");
+
+  const now = Date.now();
+  await ensureUserCloudSaveRows(env.DB, auth.uid, now);
+  const item = await env.DB.prepare("SELECT * FROM avatar_catalog WHERE avatar_id = ?").bind(avatarId).first();
+  if (!item || Number(item.enabled) !== 1) throw new HttpError(404, "Avatar unavailable");
+
+  const existing = await env.DB.prepare("SELECT avatar_id FROM user_avatar_inventory WHERE user_id = ? AND avatar_id = ?")
+    .bind(auth.uid, avatarId)
+    .first();
+  if (existing) {
+    if (equip) {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE users SET avatar_id = ?, updated_at = ? WHERE user_id = ?").bind(avatarId, now, auth.uid),
+        env.DB.prepare("UPDATE leaderboard SET avatar_id = ?, updated_at = ? WHERE user_id = ?").bind(avatarId, now, auth.uid),
+      ]);
+    }
+    const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+    const wallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+    return jsonResponse(
+      {
+        unlocked: true,
+        duplicate: true,
+        avatarId,
+        user: serializeUser(freshUser, wallet),
+        wallet: serializeWallet(wallet, freshUser),
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  const price = Math.max(0, Number(item.price || 0));
+  const currency = String(item.currency || "FREE").toUpperCase();
+  const invStmt = env.DB.prepare(
+    `INSERT OR IGNORE INTO user_avatar_inventory (user_id, avatar_id, currency_spent, amount_spent, acquired_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).bind(auth.uid, avatarId, currency, price, now);
+
+  if (currency === "FREE" || price === 0) {
+    const stmts = [invStmt];
+    if (equip) {
+      stmts.push(env.DB.prepare("UPDATE users SET avatar_id = ?, updated_at = ? WHERE user_id = ?").bind(avatarId, now, auth.uid));
+      stmts.push(env.DB.prepare("UPDATE leaderboard SET avatar_id = ?, updated_at = ? WHERE user_id = ?").bind(avatarId, now, auth.uid));
+    }
+    await env.DB.batch(stmts);
+    const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+    const wallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+    return jsonResponse(
+      {
+        unlocked: true,
+        duplicate: false,
+        avatarId,
+        user: serializeUser(freshUser, wallet),
+        wallet: serializeWallet(wallet, freshUser),
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  const result = await applyAtomicEconomyUpdate(env.DB, {
+    userId: auth.uid,
+    coinDelta: currency === "COINS" ? -price : 0,
+    spentGemDelta: currency === "DIAMONDS" ? price : 0,
+    txId: `avatar_buy_${avatarId}_${auth.uid}`,
+    txKind: "DICE_PURCHASE",
+    txCurrency: currency,
+    txAmount: -price,
+    txDescription: `Unlocked Avatar: ${item.label}`,
+    referenceId: avatarId,
+    extraUserSets: equip ? { avatar_id: avatarId } : {},
+    extraStatements: [invStmt],
+  });
+
+  return jsonResponse(
+    {
+      unlocked: true,
+      duplicate: false,
+      avatarId,
+      user: serializeUser(result.user, result.wallet),
+      wallet: serializeWallet(result.wallet, result.user),
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleUnlockBoard(request, env) {
+  const auth = await requireAuth(request, env);
+  assertNotRestricted(auth.user);
+  const body = await readJsonBody(request);
+  const boardId = String(body.boardId || "").trim().toUpperCase().slice(0, 40);
+  const equip = Boolean(body.equip);
+  if (!boardId) throw new HttpError(400, "boardId is required");
+
+  const now = Date.now();
+  await ensureUserCloudSaveRows(env.DB, auth.uid, now);
+  const item = await env.DB.prepare("SELECT * FROM board_catalog WHERE board_id = ?").bind(boardId).first();
+  if (!item || Number(item.enabled) !== 1) throw new HttpError(404, "Board unavailable");
+
+  const existing = await env.DB.prepare("SELECT board_id FROM user_board_inventory WHERE user_id = ? AND board_id = ?")
+    .bind(auth.uid, boardId)
+    .first();
+  if (existing) {
+    if (equip) {
+      await env.DB.prepare(
+        "UPDATE user_cloud_saves SET selected_board_id = ?, save_version = save_version + 1, updated_at = ? WHERE user_id = ?"
+      )
+        .bind(boardId, now, auth.uid)
+        .run();
+    }
+    const wallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+    return jsonResponse(
+      {
+        unlocked: true,
+        duplicate: true,
+        boardId,
+        user: serializeUser(auth.user, wallet),
+        wallet: serializeWallet(wallet, auth.user),
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  const price = Math.max(0, Number(item.price || 0));
+  const currency = String(item.currency || "FREE").toUpperCase();
+  const invStmt = env.DB.prepare(
+    `INSERT OR IGNORE INTO user_board_inventory (user_id, board_id, currency_spent, amount_spent, acquired_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).bind(auth.uid, boardId, currency, price, now);
+
+  if (currency === "FREE" || price === 0) {
+    const stmts = [invStmt];
+    if (equip) {
+      stmts.push(
+        env.DB.prepare(
+          "UPDATE user_cloud_saves SET selected_board_id = ?, save_version = save_version + 1, updated_at = ? WHERE user_id = ?"
+        ).bind(boardId, now, auth.uid)
+      );
+    }
+    await env.DB.batch(stmts);
+    const wallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+    return jsonResponse(
+      {
+        unlocked: true,
+        duplicate: false,
+        boardId,
+        user: serializeUser(auth.user, wallet),
+        wallet: serializeWallet(wallet, auth.user),
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  const extraStmts = [invStmt];
+  if (equip) {
+    extraStmts.push(
+      env.DB.prepare(
+        "UPDATE user_cloud_saves SET selected_board_id = ?, save_version = save_version + 1, updated_at = ? WHERE user_id = ?"
+      ).bind(boardId, now, auth.uid)
+    );
+  }
+  const result = await applyAtomicEconomyUpdate(env.DB, {
+    userId: auth.uid,
+    coinDelta: currency === "COINS" ? -price : 0,
+    spentGemDelta: currency === "DIAMONDS" ? price : 0,
+    txId: `board_buy_${boardId}_${auth.uid}`,
+    txKind: "DICE_PURCHASE",
+    txCurrency: currency,
+    txAmount: -price,
+    txDescription: `Unlocked Board: ${item.title}`,
+    referenceId: boardId,
+    extraStatements: extraStmts,
+  });
+
+  return jsonResponse(
+    {
+      unlocked: true,
+      duplicate: false,
+      boardId,
+      user: serializeUser(result.user, result.wallet),
+      wallet: serializeWallet(result.wallet, result.user),
+    },
+    200,
+    request,
+    env
+  );
 }
 
 // 5. LEADERBOARD, GAME SETTINGS, REPORTS & TOURNAMENTS
@@ -1773,8 +2902,10 @@ async function handleGetLeaderboard(request, env) {
 }
 
 async function handleGetGameSettings(request, env) {
-  await requireAuth(request, env);
+  const auth = await requireAuth(request, env);
   const settings = await getSettings(env.DB);
+  const tierRows = await getEntryFeeTiers(env.DB, { includeDisabled: false });
+  const levelProgress = computePlayerLevelProgress(auth.user);
   return jsonResponse(
     {
       startingCoins: Number(settings.starting_coins),
@@ -1783,14 +2914,130 @@ async function handleGetGameSettings(request, env) {
       entryFeeDefault: Number(settings.entry_fee_default),
       commissionPercent: Number(settings.commission_percent),
       rankShares3P: JSON.parse(settings.rank_shares_3p_json || "[70,30,0]"),
-      rankShares4P: JSON.parse(settings.rank_shares_4p_json || "[60,30,10,0]"),
+      rankShares4P: normalize4PShares(JSON.parse(settings.rank_shares_4p_json || "[70,15,10,5]")),
       maintenanceMode: Number(settings.maintenance_mode) === 1,
+      maintenanceEstimatedMinutes: clamp(settings.maintenance_estimated_minutes ?? 150, 1, 43_200),
+      maintenanceMessage: String(settings.maintenance_message || ""),
+      entryFeeTiers: tierRows.map((r) => serializeEntryFeeTier(r, levelProgress.level, Number(auth.user.coins))),
       updatedAt: Number(settings.updated_at),
     },
     200,
     request,
     env
   );
+}
+
+async function handleGetEntryFeeTiers(request, env) {
+  const auth = await requireAuth(request, env);
+  const tierRows = await getEntryFeeTiers(env.DB, { includeDisabled: false });
+  const levelProgress = computePlayerLevelProgress(auth.user);
+  const coins = Number(auth.user.coins);
+  const serialized = tierRows.map((r) => serializeEntryFeeTier(r, levelProgress.level, coins));
+  const nextUnlockTier = serialized.find((t) => !t.unlocked && t.enabled) || null;
+  return jsonResponse(
+    {
+      tiers: serialized,
+      playerProgress: levelProgress,
+      playerCoins: coins,
+      nextUnlockTier,
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminEntryFeeTiers(request, env, tierId = "") {
+  const adminAuth = await requireAdmin(request, env);
+  await ensureEntryFeeSchema(env.DB);
+
+  if (request.method === "GET") {
+    const tierRows = await getEntryFeeTiers(env.DB, { includeDisabled: true });
+    const logsRes = await env.DB.prepare(
+      "SELECT * FROM admin_logs WHERE action = 'UPDATE_ENTRY_FEE_TIER' ORDER BY created_at DESC LIMIT 40"
+    ).all();
+    return jsonResponse(
+      {
+        tiers: tierRows.map((r) => serializeEntryFeeTier(r)),
+        logs: logsRes.results || [],
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  const cleanTierId = String(tierId || "").trim();
+  if (!cleanTierId) throw new HttpError(400, "tierId is required");
+  const existing = await env.DB.prepare("SELECT * FROM entry_fee_tiers WHERE tier_id = ?")
+    .bind(cleanTierId)
+    .first();
+  if (!existing) throw new HttpError(404, "Entry Fee tier not found");
+
+  const body = await readJsonBody(request);
+  const nextEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : Number(existing.enabled);
+  const nextRequiredLevel = body.requiredLevel !== undefined
+    ? clamp(body.requiredLevel, 1, 100)
+    : Number(existing.required_level);
+  const nextEntryFee = body.entryFee !== undefined
+    ? Math.trunc(Number(body.entryFee))
+    : Number(existing.entry_fee);
+  if (!Number.isInteger(nextEntryFee) || nextEntryFee <= 0 || nextEntryFee > MAX_ENTRY_FEE_LIMIT) {
+    throw new HttpError(400, `entryFee must be a positive integer between 1 and ${MAX_ENTRY_FEE_LIMIT.toLocaleString("en-US")}`, "INVALID_ENTRY_FEE");
+  }
+  if (nextEntryFee !== Number(existing.entry_fee)) {
+    const conflict = await env.DB.prepare(
+      "SELECT tier_id FROM entry_fee_tiers WHERE entry_fee = ? AND tier_id != ?"
+    )
+      .bind(nextEntryFee, cleanTierId)
+      .first();
+    if (conflict) {
+      throw new HttpError(409, `Entry Fee ${nextEntryFee} is already assigned to tier ${conflict.tier_id}`, "DUPLICATE_ENTRY_FEE");
+    }
+  }
+  const nextFeePct = body.platformFeePercent !== undefined
+    ? clamp(body.platformFeePercent, 0, 50)
+    : Number(existing.platform_fee_percent);
+  const nextWinnerPct = 100 - nextFeePct;
+  const totalPot2P = nextEntryFee * 2;
+  const nextPlatformFee = Math.floor((totalPot2P * nextFeePct) / 100);
+  const nextWinnerReward = totalPot2P - nextPlatformFee;
+  const now = Date.now();
+
+  await env.DB.prepare(
+    `UPDATE entry_fee_tiers SET
+      required_level = ?, entry_fee = ?, winner_reward = ?, platform_fee = ?,
+      platform_fee_percent = ?, winner_reward_percent = ?, enabled = ?,
+      updated_by = ?, updated_at = ?
+     WHERE tier_id = ?`
+  )
+    .bind(
+      nextRequiredLevel,
+      nextEntryFee,
+      nextWinnerReward,
+      nextPlatformFee,
+      nextFeePct,
+      nextWinnerPct,
+      nextEnabled,
+      adminAuth.uid,
+      now,
+      cleanTierId
+    )
+    .run();
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "UPDATE_ENTRY_FEE_TIER",
+    cleanTierId,
+    `Level ${nextRequiredLevel}`,
+    `fee=${existing.entry_fee}->${nextEntryFee}, lvl=${existing.required_level}->${nextRequiredLevel}, feePct=${existing.platform_fee_percent}->${nextFeePct}%, enabled=${existing.enabled}->${nextEnabled}`
+  );
+
+  const updated = await env.DB.prepare("SELECT * FROM entry_fee_tiers WHERE tier_id = ?")
+    .bind(cleanTierId)
+    .first();
+  return jsonResponse({ tier: serializeEntryFeeTier(updated) }, 200, request, env);
 }
 
 async function handleCreateReport(request, env) {
@@ -1955,26 +3202,70 @@ async function handleCreateRoom(request, env) {
     throw new HttpError(503, "Servers are currently in maintenance mode");
   }
 
+  // STRICT SECURITY: Never allow client-submitted custom entry fees, reward overrides, or level claims
+  if (
+    body.customEntryFee !== undefined ||
+    body.winnerReward !== undefined ||
+    body.platformFee !== undefined ||
+    body.requiredLevel !== undefined ||
+    body.level !== undefined
+  ) {
+    throw new HttpError(400, "Custom Entry Fee or reward/level overrides are forbidden.", "CUSTOM_ENTRY_FEE_FORBIDDEN");
+  }
+
+  await ensureEntryFeeSchema(env.DB);
+  const requestedTierId = String(body.tierId || "").trim();
+  const hasExplicitEntryFee = body.entryFee !== undefined && body.entryFee !== null;
+  const tier = await resolveValidatedEntryFeeTier(env.DB, {
+    tierId: requestedTierId,
+    entryFee: requestedTierId ? null : (hasExplicitEntryFee ? body.entryFee : settings.entry_fee_default),
+    requireEnabled: true,
+  });
+
+  // If both tierId and entryFee were sent, reject any mismatch attempt
+  if (requestedTierId && hasExplicitEntryFee && Number(body.entryFee) !== Number(tier.entry_fee)) {
+    throw new HttpError(400, "Entry Fee does not match selected tier.", "INVALID_ENTRY_FEE");
+  }
+
+  const playerLevel = computePlayerLevelProgress(auth.user).level;
+  const requiredLevel = Number(tier.required_level);
+  if (playerLevel < requiredLevel) {
+    throw new HttpError(
+      403,
+      `Level ${requiredLevel} required to play ${Number(tier.entry_fee).toLocaleString("en-US")} coin matches (Your level: ${playerLevel}).`,
+      "LEVEL_LOCKED"
+    );
+  }
+
   const visibility = body.visibility === "PRIVATE" ? "PRIVATE" : "PUBLIC";
   const maxPlayers = [2, 3, 4].includes(Number(body.maxPlayers)) ? Number(body.maxPlayers) : 4;
-  const entryFee = clamp(body.entryFee ?? settings.entry_fee_default, 0, 100_000);
+  const entryFee = Number(tier.entry_fee);
+  const commission = maxPlayers === 4
+    ? 0
+    : clamp(Number(tier.platform_fee_percent ?? settings.commission_percent ?? 5), 0, 50);
+  const totalPot = entryFee * maxPlayers;
+  const platformFeeAmount = maxPlayers === 4 ? 0 : Math.floor((totalPot * commission) / 100);
   const ruleVariant = ["CLASSIC", "RUSH", "ONE_KILL_WIN", "QUICK", "POPULAR", "MASK"].includes(body.ruleVariant)
     ? body.ruleVariant
     : "CLASSIC";
+
+  if (Number(auth.user.coins) < entryFee) {
+    throw new HttpError(400, "Insufficient coins balance", "INSUFFICIENT_COINS");
+  }
 
   const roomId = randomId("room");
   const roomCode = generateRoomCode();
   const now = Date.now();
   const colorSlot = 0;
-  const commission = clamp(settings.commission_percent ?? 5, 0, 50);
 
   const insertRoomStmt = env.DB.prepare(
     `INSERT INTO rooms (
       id, room_code, host_uid, visibility, status, max_players, entry_fee, prize_pool,
       member_uids_json, player_names_json, player_colors_json, player_avatars_json,
       player_countries_json, player_coins_json, player_dice_skins_json,
-      rule_variant, commission_percent, version, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'WAITING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      rule_variant, commission_percent, tier_id, required_level, platform_fee_amount,
+      version, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'WAITING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
   ).bind(
     roomId,
     roomCode,
@@ -1992,28 +3283,27 @@ async function handleCreateRoom(request, env) {
     JSON.stringify({ [auth.uid]: auth.user.equipped_dice_id }),
     ruleVariant,
     commission,
+    tier.tier_id,
+    requiredLevel,
+    platformFeeAmount,
     now,
     now
   );
 
-  if (entryFee > 0) {
-    await applyAtomicEconomyUpdate(env.DB, {
-      userId: auth.uid,
-      coinDelta: -entryFee,
-      txId: `entry_${roomId}_${auth.uid}`,
-      txKind: "MATCH_ENTRY",
-      txCurrency: "COINS",
-      txAmount: -entryFee,
-      txDescription: `Joined ${visibility} Room #${roomCode}`,
-      referenceId: roomId,
-      extraStatements: [insertRoomStmt],
-    });
-  } else {
-    await insertRoomStmt.run();
-  }
+  await applyAtomicEconomyUpdate(env.DB, {
+    userId: auth.uid,
+    coinDelta: -entryFee,
+    txId: `entry_${roomId}_${auth.uid}`,
+    txKind: "MATCH_ENTRY",
+    txCurrency: "COINS",
+    txAmount: -entryFee,
+    txDescription: `Joined ${visibility} Room #${roomCode} (Lv.${requiredLevel} tier)`,
+    referenceId: roomId,
+    extraStatements: [insertRoomStmt],
+  });
 
   const roomRow = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(roomId).first();
-  return jsonResponse({ room: serializeRoom(roomRow) }, 201, request, env);
+  return jsonResponse({ room: serializeRoom(roomRow), tier: serializeEntryFeeTier(tier, playerLevel, Number(auth.user.coins) - entryFee) }, 201, request, env);
 }
 
 async function handleJoinRoom(request, env) {
@@ -2039,6 +3329,44 @@ async function handleJoinRoom(request, env) {
   if (members.length >= Number(room.max_players)) throw new HttpError(409, "Room is full");
 
   const entryFee = Number(room.entry_fee);
+  await ensureEntryFeeSchema(env.DB);
+  let requiredLevel = Number(room.required_level || 1);
+  if (entryFee > 0) {
+    const matchedTier = room.tier_id
+      ? await env.DB.prepare("SELECT * FROM entry_fee_tiers WHERE tier_id = ?").bind(room.tier_id).first()
+      : await env.DB.prepare("SELECT * FROM entry_fee_tiers WHERE entry_fee = ?").bind(entryFee).first();
+    if (matchedTier) {
+      if (Number(matchedTier.enabled) !== 1) {
+        throw new HttpError(403, "This Entry Fee tier is currently disabled.", "TIER_DISABLED");
+      }
+      requiredLevel = Math.max(requiredLevel, Number(matchedTier.required_level || 1));
+    }
+  }
+
+  // Strictly enforce authenticated user's authoritative D1 level before joining
+  const playerLevel = computePlayerLevelProgress(auth.user).level;
+  if (playerLevel < requiredLevel) {
+    throw new HttpError(
+      403,
+      `Level ${requiredLevel} required to join this room (Your level: ${playerLevel}).`,
+      "LEVEL_LOCKED"
+    );
+  }
+
+  if (entryFee > 0 && Number(auth.user.coins) < entryFee) {
+    throw new HttpError(400, "Insufficient coins balance", "INSUFFICIENT_COINS");
+  }
+
+  // Idempotency guard against concurrent duplicate entry deductions
+  const txId = `entry_${room.id}_${auth.uid}`;
+  const existingTx = entryFee > 0
+    ? await env.DB.prepare("SELECT id FROM transactions WHERE id = ?").bind(txId).first()
+    : null;
+  if (existingTx) {
+    const latestRoom = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(room.id).first();
+    return jsonResponse({ room: serializeRoom(latestRoom), duplicate: true }, 200, request, env);
+  }
+
   const playerNames = JSON.parse(room.player_names_json || "{}");
   const playerColors = JSON.parse(room.player_colors_json || "{}");
   const playerAvatars = JSON.parse(room.player_avatars_json || "{}");
@@ -2059,46 +3387,71 @@ async function handleJoinRoom(request, env) {
 
   const now = Date.now();
   const nextPrizePool = Number(room.prize_pool) + entryFee;
+  const updateRoomStmt = env.DB.prepare(
+    `UPDATE rooms SET
+      prize_pool = ?, member_uids_json = ?, player_names_json = ?, player_colors_json = ?,
+      player_avatars_json = ?, player_countries_json = ?, player_coins_json = ?,
+      player_dice_skins_json = ?, version = version + 1, updated_at = ?
+     WHERE id = ? AND version = ? AND status = 'WAITING'`
+  ).bind(
+    nextPrizePool,
+    JSON.stringify(members),
+    JSON.stringify(playerNames),
+    JSON.stringify(playerColors),
+    JSON.stringify(playerAvatars),
+    JSON.stringify(playerCountries),
+    JSON.stringify(playerCoins),
+    JSON.stringify(playerDiceSkins),
+    now,
+    room.id,
+    Number(room.version)
+  );
 
-  const updateRoom = async () => {
-    const res = await env.DB.prepare(
-      `UPDATE rooms SET
-        prize_pool = ?, member_uids_json = ?, player_names_json = ?, player_colors_json = ?,
-        player_avatars_json = ?, player_countries_json = ?, player_coins_json = ?,
-        player_dice_skins_json = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND version = ? AND status = 'WAITING'`
-    )
-      .bind(
-        nextPrizePool,
-        JSON.stringify(members),
-        JSON.stringify(playerNames),
-        JSON.stringify(playerColors),
-        JSON.stringify(playerAvatars),
-        JSON.stringify(playerCountries),
-        JSON.stringify(playerCoins),
-        JSON.stringify(playerDiceSkins),
-        now,
-        room.id,
-        Number(room.version)
-      )
-      .run();
-    if (!res.meta || res.meta.changes !== 1) {
-      throw new HttpError(409, "Room updated concurrently, please retry");
-    }
-  };
-
-  await updateRoom();
   if (entryFee > 0) {
-    await applyAtomicEconomyUpdate(env.DB, {
-      userId: auth.uid,
-      coinDelta: -entryFee,
-      txId: `entry_${room.id}_${auth.uid}`,
-      txKind: "MATCH_ENTRY",
-      txCurrency: "COINS",
-      txAmount: -entryFee,
-      txDescription: `Joined Room #${room.room_code}`,
-      referenceId: room.id,
-    });
+    // Deduct FIRST with deterministic txId PK and execute conditional room update in same atomic batch
+    let ecoRes;
+    try {
+      ecoRes = await applyAtomicEconomyUpdate(env.DB, {
+        userId: auth.uid,
+        coinDelta: -entryFee,
+        txId,
+        txKind: "MATCH_ENTRY",
+        txCurrency: "COINS",
+        txAmount: -entryFee,
+        txDescription: `Joined Room #${room.room_code}`,
+        referenceId: room.id,
+        extraStatements: [updateRoomStmt],
+      });
+    } catch (err) {
+      if (String(err?.message || "").includes("UNIQUE constraint")) {
+        const latestRoom = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(room.id).first();
+        if (latestRoom && JSON.parse(latestRoom.member_uids_json || "[]").includes(auth.uid)) {
+          return jsonResponse({ room: serializeRoom(latestRoom), duplicate: true }, 200, request, env);
+        }
+        throw new HttpError(409, "Entry fee already processed for this room", "DUPLICATE_ENTRY");
+      }
+      throw err;
+    }
+    const roomBatchResult = ecoRes.batchResults?.[ecoRes.batchResults.length - 1];
+    if (!roomBatchResult?.meta || roomBatchResult.meta.changes !== 1) {
+      // Room version changed concurrently â€” immediately refund atomically so coins are never lost
+      await applyAtomicEconomyUpdate(env.DB, {
+        userId: auth.uid,
+        coinDelta: entryFee,
+        txId: `refund_race_${room.id}_${auth.uid}_${now}`,
+        txKind: "MATCH_REFUND",
+        txCurrency: "COINS",
+        txAmount: entryFee,
+        txDescription: `Auto-refund: concurrent join conflict #${room.room_code}`,
+        referenceId: room.id,
+      });
+      throw new HttpError(409, "Room updated concurrently, please retry", "ROOM_CONCURRENCY_CONFLICT");
+    }
+  } else {
+    const res = await updateRoomStmt.run();
+    if (!res.meta || res.meta.changes !== 1) {
+      throw new HttpError(409, "Room updated concurrently, please retry", "ROOM_CONCURRENCY_CONFLICT");
+    }
   }
 
   const freshRoom = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(room.id).first();
@@ -2120,10 +3473,18 @@ async function handleRoomStateUpdate(request, env, roomId, action) {
     if (room.host_uid !== auth.uid) throw new HttpError(403, "Only host can start the room");
     if (room.status !== "WAITING") throw new HttpError(409, "Room already started");
     if (members.length < 2) throw new HttpError(400, "At least 2 players required");
+    const actualPlayers = Math.max(2, Math.min(4, members.length));
+    const commission = actualPlayers === 4 ? 0 : clamp(Number(room.commission_percent ?? 5), 0, 50);
+    const totalPot = Number(room.entry_fee || 0) * actualPlayers;
+    const platformFeeAmount = actualPlayers === 4 ? 0 : Math.floor((totalPot * commission) / 100);
     await env.DB.prepare(
-      "UPDATE rooms SET status = 'PLAYING', turn_phase = 'ROLL', last_action_text = 'Match started!', version = version + 1, updated_at = ? WHERE id = ? AND version = ?"
+      `UPDATE rooms SET
+        status = 'PLAYING', max_players = ?, prize_pool = ?, commission_percent = ?,
+        platform_fee_amount = ?, turn_phase = 'ROLL', last_action_text = 'Match started!',
+        version = version + 1, updated_at = ?
+       WHERE id = ? AND version = ?`
     )
-      .bind(now, roomId, Number(room.version))
+      .bind(actualPlayers, totalPot, commission, platformFeeAmount, now, roomId, Number(room.version))
       .run();
   } else if (action === "roll") {
     if (room.status !== "PLAYING" || room.turn_phase !== "ROLL") {
@@ -2142,7 +3503,7 @@ async function handleRoomStateUpdate(request, env, roomId, action) {
     if (nextSixes >= 3) {
       turnPhase = "ROLL";
       nextTurnIndex = (nextTurnIndex + 1) % members.length;
-      nextActionText = `${auth.user.username} rolled three 6s — turn forfeited!`;
+      nextActionText = `${auth.user.username} rolled three 6s â€” turn forfeited!`;
     }
     const res = await env.DB.prepare(
       `UPDATE rooms SET dice_value = ?, consecutive_sixes = ?, turn_phase = ?, current_turn_index = ?,
@@ -2236,26 +3597,133 @@ async function handleLeaveRoom(request, env, roomId) {
       }
     }
   } else if (room.status === "PLAYING") {
-    const forfeited = JSON.parse(room.forfeited_uids_json || "[]");
-    if (!forfeited.includes(auth.uid)) forfeited.push(auth.uid);
-    const active = members.filter((u) => !forfeited.includes(u));
-    const names = JSON.parse(room.player_names_json || "{}");
+    let applied = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const latest = attempt === 0
+        ? room
+        : await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(roomId).first();
+      if (!latest || latest.status !== "PLAYING") {
+        applied = true;
+        break;
+      }
+      const curMembers = JSON.parse(latest.member_uids_json || "[]");
+      if (!curMembers.includes(auth.uid)) throw new HttpError(403, "Not in room");
+      const forfeited = JSON.parse(latest.forfeited_uids_json || "[]");
+      const finished = JSON.parse(latest.finished_uids_json || "[]");
+      if (forfeited.includes(auth.uid)) {
+        applied = true;
+        break;
+      }
+      const nextForfeited = Array.from(new Set([...forfeited, auth.uid]));
+      const excluded = new Set([...finished, ...nextForfeited]);
+      const active = curMembers.filter((u) => !excluded.has(u));
+      const names = JSON.parse(latest.player_names_json || "{}");
+      const leaverName = String(auth.user.username || names[auth.uid] || "Player").slice(0, 24);
+      const curTurnIdx = Number(latest.current_turn_index || 0);
+      const wasLeaverTurn = curMembers[curTurnIdx] === auth.uid;
 
-    if (active.length <= 1) {
-      const winnerUid = active[0] || "";
-      const winnerName = names[winnerUid] || "";
-      await env.DB.prepare(
-        `UPDATE rooms SET forfeited_uids_json = ?, status = 'FINISHED', turn_phase = 'GAME_OVER',
-         winner_uid = ?, winner_name = ?, last_action_text = ?, version = version + 1, updated_at = ? WHERE id = ?`
-      )
-        .bind(JSON.stringify(forfeited), winnerUid, winnerName, `${auth.user.username} forfeited`, now, roomId)
-        .run();
-    } else {
-      await env.DB.prepare(
-        "UPDATE rooms SET forfeited_uids_json = ?, last_action_text = ?, version = version + 1, updated_at = ? WHERE id = ?"
-      )
-        .bind(JSON.stringify(forfeited), `${auth.user.username} left match`, now, roomId)
-        .run();
+      let res;
+      if (active.length <= 1) {
+        const finalFinished = Array.from(new Set([...finished, ...(active.length === 1 ? [active[0]] : [])]));
+        const winnerUid = finalFinished[0] || "";
+        const winnerName = String(names[winnerUid] || "Champion").slice(0, 40);
+        const actionText = curMembers.length <= 2
+          ? `${leaverName} left â€“ ${winnerName} wins!`
+          : `${leaverName} left â€“ ${winnerName} is the last player standing!`;
+        res = await env.DB.prepare(
+          `UPDATE rooms SET forfeited_uids_json = ?, finished_uids_json = ?, status = 'FINISHED', turn_phase = 'GAME_OVER',
+           dice_value = 0, consecutive_sixes = 0, winner_uid = ?, winner_name = ?, last_action_text = ?,
+           turn_number = turn_number + 1, version = version + 1, updated_at = ?
+           WHERE id = ? AND version = ? AND status = 'PLAYING'`
+        )
+          .bind(
+            JSON.stringify(nextForfeited),
+            JSON.stringify(finalFinished),
+            winnerUid,
+            winnerName,
+            actionText.slice(0, 140),
+            now,
+            roomId,
+            Number(latest.version)
+          )
+          .run();
+      } else {
+        let nextTurnIdx = curTurnIdx;
+        if (wasLeaverTurn && curMembers.length > 0) {
+          for (let step = 1; step <= curMembers.length; step++) {
+            const candidateIdx = (curTurnIdx + step) % curMembers.length;
+            if (!excluded.has(curMembers[candidateIdx])) {
+              nextTurnIdx = candidateIdx;
+              break;
+            }
+          }
+        }
+        const nextPhase = wasLeaverTurn ? "ROLL" : latest.turn_phase;
+        const nextDice = wasLeaverTurn ? 0 : Number(latest.dice_value || 0);
+        const nextSixes = wasLeaverTurn ? 0 : Number(latest.consecutive_sixes || 0);
+        res = await env.DB.prepare(
+          `UPDATE rooms SET forfeited_uids_json = ?, current_turn_index = ?, turn_phase = ?, dice_value = ?,
+           consecutive_sixes = ?, last_action_text = ?, turn_number = turn_number + 1, version = version + 1, updated_at = ?
+           WHERE id = ? AND version = ? AND status = 'PLAYING'`
+        )
+          .bind(
+            JSON.stringify(nextForfeited),
+            nextTurnIdx,
+            nextPhase,
+            nextDice,
+            nextSixes,
+            `${leaverName} left â€“ match continues!`.slice(0, 140),
+            now,
+            roomId,
+            Number(latest.version)
+          )
+          .run();
+      }
+      if (res && res.meta && res.meta.changes === 1) {
+        applied = true;
+        break;
+      }
+    }
+
+    if (!applied) throw new HttpError(409, "Concurrent leave conflict â€” please retry");
+
+    // Idempotent quitter loss & capped forfeit penalty recording (never double-deducts entry fee)
+    const histId = `match_room_${roomId}_${auth.uid}`;
+    const existingHist = await env.DB.prepare("SELECT id FROM user_match_history WHERE id = ? OR (room_id = ? AND user_id = ?) LIMIT 1")
+      .bind(histId, roomId, auth.uid)
+      .first();
+    if (!existingHist) {
+      const entryTx = await env.DB.prepare("SELECT id FROM transactions WHERE id = ? OR (reference_id = ? AND user_id = ? AND kind = 'MATCH_ENTRY') LIMIT 1")
+        .bind(`entry_${roomId}_${auth.uid}`, roomId, auth.uid)
+        .first();
+      const penaltyCap = Math.max(0, fee);
+      const userCoins = Math.max(0, Number(auth.user.coins || 0));
+      const extraDeduction = (!entryTx && penaltyCap > 0) ? -Math.min(penaltyCap, userCoins) : 0;
+      const recordedDelta = penaltyCap > 0 ? -penaltyCap : 0;
+      const names = JSON.parse(room.player_names_json || "{}");
+      const opps = members.filter((u) => u !== auth.uid).map((u) => names[u] || "Player").join(", ") || "Online Players";
+      const mode = room.visibility === "PRIVATE" ? "ONLINE_PRIVATE" : "ONLINE_PUBLIC";
+      const rank = clamp(members.length, 2, 4);
+
+      const histStmt = env.DB.prepare(
+        `INSERT OR IGNORE INTO user_match_history (id, match_id, user_id, room_id, mode, outcome, player_count, coins_delta, rank, opponents_summary, created_at)
+         VALUES (?, ?, ?, ?, ?, 'LOSS', ?, ?, ?, ?, ?)`
+      ).bind(histId, `room_${roomId}_${auth.uid}`, auth.uid, roomId, mode, rank, recordedDelta, rank, `Forfeited vs ${opps}`.slice(0, 120), now);
+
+      await applyAtomicEconomyUpdate(env.DB, {
+        userId: auth.uid,
+        coinDelta: extraDeduction,
+        lossesDelta: 1,
+        gamesPlayedDelta: 1,
+        nextWinStreak: 0,
+        txId: extraDeduction < 0 ? `forfeit_${roomId}_${auth.uid}` : null,
+        txKind: "MATCH_ENTRY",
+        txCurrency: "COINS",
+        txAmount: extraDeduction,
+        txDescription: `Forfeit penalty (Room #${room.room_code})`,
+        referenceId: roomId,
+        extraStatements: [histStmt],
+      });
     }
   }
 
@@ -2322,14 +3790,53 @@ async function handleRecordMatchOutcome(request, env) {
       if (outcome === "WIN" && room.winner_uid && room.winner_uid !== auth.uid) {
         throw new HttpError(403, "User is not the recorded winner of this room");
       }
-      const netPool = Math.floor((Number(room.prize_pool) * (100 - Number(room.commission_percent))) / 100);
-      const shares = playerCount >= 4
-        ? JSON.parse(settings.rank_shares_4p_json || "[60,30,10,0]")
-        : playerCount === 3
-          ? JSON.parse(settings.rank_shares_3p_json || "[70,30,0]")
-          : [100, 0];
-      const pct = Number(shares[rank - 1] || 0);
-      coinsDelta = Math.floor((netPool * pct) / 100);
+      const roomFee = Number(room.entry_fee || 0);
+      const effectivePlayers = clamp(Number(room.max_players || playerCount), 2, 4);
+      const didForfeit = forfeited.includes(auth.uid);
+      if (didForfeit) {
+        coinsDelta = 0;
+      } else if (roomFee > 0) {
+        const totalPool = roomFee * effectivePlayers;
+        if (effectivePlayers === 2) {
+          const commissionPct = clamp(Number(room.commission_percent ?? 5), 0, 50);
+          const exactSpec = EXACT_ENTRY_FEE_REWARDS[roomFee] || null;
+          if (rank === 1) {
+            coinsDelta = (exactSpec && commissionPct === 5)
+              ? exactSpec.winnerReward
+              : totalPool - Math.floor((totalPool * commissionPct) / 100);
+          } else {
+            coinsDelta = 0;
+          }
+        } else if (effectivePlayers === 4) {
+          // 4-player match: ZERO platform fee; full totalPool split across Ranks 1..4 (70% / 15% / 10% / 5%)
+          const exact4P = EXACT_4P_RANK_REWARDS[roomFee] || null;
+          if (exact4P) {
+            coinsDelta = Number(exact4P[rank - 1] || 0);
+          } else {
+            const shares4P = normalize4PShares(JSON.parse(settings.rank_shares_4p_json || "[70,15,10,5]"));
+            const rankPayouts = shares4P.map((pct) => Math.floor((totalPool * Number(pct || 0)) / 100));
+            const allocated = rankPayouts.reduce((acc, v) => acc + v, 0);
+            if (rankPayouts.length > 0 && allocated < totalPool) {
+              rankPayouts[0] += totalPool - allocated;
+            }
+            coinsDelta = Number(rankPayouts[rank - 1] || 0);
+          }
+        } else {
+          // 3-player match: standard commissionPercent + 3P rank shares (70% / 30% / 0%)
+          const commissionPct = clamp(Number(room.commission_percent ?? settings.commission_percent ?? 5), 0, 50);
+          const platformFee = Math.floor((totalPool * commissionPct) / 100);
+          const netPool = totalPool - platformFee;
+          const rawShares = JSON.parse(settings.rank_shares_3p_json || "[70,30,0]");
+          const rankPayouts = [0, 1, 2].map((idx) => Math.floor((netPool * Number(rawShares[idx] || 0)) / 100));
+          const allocated = rankPayouts.reduce((acc, v) => acc + v, 0);
+          if (rankPayouts.length > 0 && allocated < netPool) {
+            rankPayouts[0] += netPool - allocated;
+          }
+          coinsDelta = Number(rankPayouts[rank - 1] || 0);
+        }
+      } else {
+        coinsDelta = outcome === "WIN" ? clamp(settings.win_reward_coins ?? 250, 0, 5000) : 0;
+      }
     } else {
       // Firestore-mirrored online match room: reject if client flags forfeited & WIN, and cap payout cleanly
       if (body.forfeited === true && outcome === "WIN") {
@@ -3466,7 +4973,7 @@ async function handleAdminAdjustWallet(request, env, targetUid) {
       tabGroup: "WALLET",
       ctaText: "Open Wallet",
       deepLinkTarget: "WALLET",
-      rewardInfo: parts.join(" • "),
+      rewardInfo: parts.join(" â€¢ "),
       priority: "HIGH",
     });
   }
@@ -3611,28 +5118,47 @@ async function handleAdminSettings(request, env) {
 
   const body = await readJsonBody(request);
   const current = await getSettings(env.DB);
+  let nextDefaultFee = Number(current.entry_fee_default);
+  if (body.entryFeeDefault !== undefined && body.entryFeeDefault !== null) {
+    const validatedTier = await resolveValidatedEntryFeeTier(env.DB, {
+      entryFee: body.entryFeeDefault,
+      requireEnabled: false,
+    });
+    nextDefaultFee = Number(validatedTier.entry_fee);
+  }
+  const nextMaintMins = clamp(
+    body.maintenanceEstimatedMinutes ?? current.maintenance_estimated_minutes ?? 150,
+    1,
+    43_200
+  );
+  const nextMaintMessage =
+    body.maintenanceMessage !== undefined && body.maintenanceMessage !== null
+      ? String(body.maintenanceMessage).trim().slice(0, 240)
+      : String(current.maintenance_message || "");
   const now = Date.now();
   await env.DB.prepare(
     `UPDATE game_settings SET
       starting_coins = ?, daily_reward_coins = ?, win_reward_coins = ?,
       entry_fee_default = ?, commission_percent = ?,
       rank_shares_3p_json = ?, rank_shares_4p_json = ?,
-      maintenance_mode = ?, updated_at = ?
+      maintenance_mode = ?, maintenance_estimated_minutes = ?, maintenance_message = ?, updated_at = ?
      WHERE config_id = 'gameSettings'`
   )
     .bind(
       clamp(body.startingCoins ?? current.starting_coins, 0, 100_000),
       clamp(body.dailyRewardCoins ?? current.daily_reward_coins, 0, 100_000),
       clamp(body.winRewardCoins ?? current.win_reward_coins, 0, 500_000),
-      clamp(body.entryFeeDefault ?? current.entry_fee_default, 0, 100_000),
+      nextDefaultFee,
       clamp(body.commissionPercent ?? current.commission_percent, 0, 50),
       JSON.stringify(Array.isArray(body.rankShares3P) ? body.rankShares3P : JSON.parse(current.rank_shares_3p_json)),
       JSON.stringify(Array.isArray(body.rankShares4P) ? body.rankShares4P : JSON.parse(current.rank_shares_4p_json)),
       body.maintenanceMode ? 1 : 0,
+      nextMaintMins,
+      nextMaintMessage,
       now
     )
     .run();
-  await writeAdminAuditLog(env.DB, adminAuth, "UPDATE_GAME_SETTINGS", "gameSettings", "Config", "Updated global economy & room settings");
+  await writeAdminAuditLog(env.DB, adminAuth, "UPDATE_GAME_SETTINGS", "gameSettings", "Config", `Updated global economy (defaultFee=${nextDefaultFee}, maint=${body.maintenanceMode ? 1 : 0}, mins=${nextMaintMins})`);
   return handleGetGameSettings(request, env);
 }
 
@@ -3740,7 +5266,7 @@ async function handleAdminTournaments(request, env, tournamentId = "") {
           title,
           adminAuth.uid,
           `Tournament Open: ${title}`,
-          `Entry: ${entryFee} Coins • Prize Pool: ${prizePool} Coins. ${description}`,
+          `Entry: ${entryFee} Coins â€¢ Prize Pool: ${prizePool} Coins. ${description}`,
           `${prizePool} Coins Prize Pool`,
           now,
           now,
@@ -4670,11 +6196,19 @@ async function routeRequest(request, env) {
   if (method === "POST" && path === "/api/rewards/ad") return handleClaimAdReward(request, runtimeEnv);
   if (method === "POST" && path === "/api/shop/iap/fulfill") return handleIapFulfill(request, runtimeEnv);
 
-  // 3D Dice Store
+  // Complete Cloud Save System
+  if (method === "GET" && path === "/api/cloud-save") return handleGetCloudSave(request, runtimeEnv);
+  if (method === "PUT" && path === "/api/cloud-save/settings") return handleUpdateCloudSettings(request, runtimeEnv);
+  if (method === "PUT" && path === "/api/cloud-save/selection") return handleUpdateCloudSelection(request, runtimeEnv);
+  if (method === "PUT" && path === "/api/cloud-save/progress") return handleUpdateCloudProgress(request, runtimeEnv);
+
+  // 3D Dice, Avatars & Boards Store
   if (method === "GET" && path === "/api/dice/catalog") return handleGetDiceCatalog(request, runtimeEnv);
   if (method === "POST" && path === "/api/dice/purchase") return handlePurchaseDice(request, runtimeEnv);
   if (method === "POST" && path === "/api/dice/equip") return handleEquipDice(request, runtimeEnv, false);
   if (method === "POST" && path === "/api/dice/unequip") return handleEquipDice(request, runtimeEnv, true);
+  if (method === "POST" && path === "/api/avatars/unlock") return handleUnlockAvatar(request, runtimeEnv);
+  if (method === "POST" && path === "/api/boards/unlock") return handleUnlockBoard(request, runtimeEnv);
 
   // Leaderboard, Config, Reports, Tournaments
   if (method === "GET" && path === "/api/leaderboard") return handleGetLeaderboard(request, runtimeEnv);
@@ -4688,6 +6222,9 @@ async function routeRequest(request, env) {
   if ((m = path.match(/^\/api\/tournaments\/([^/]+)\/(join|leave)$/)) && method === "POST") {
     return handleJoinTournament(request, runtimeEnv, m[1], m[2] === "join");
   }
+
+  // Entry Fee Tiers (Level-Based Unlock System)
+  if (method === "GET" && path === "/api/entry-fee-tiers") return handleGetEntryFeeTiers(request, runtimeEnv);
 
   // Online Rooms & Matches
   if (method === "GET" && path === "/api/rooms/waiting") return handleListRooms(request, runtimeEnv, "waiting");
@@ -4733,6 +6270,12 @@ async function routeRequest(request, env) {
     return handleAdminDashboardQueries(request, runtimeEnv, "ban_history", m[1]);
   }
   if (method === "POST" && path === "/api/admin/claims") return handleAdminGrantRole(request, runtimeEnv);
+  if ((m = path.match(/^\/api\/admin\/entry-fee-tiers\/([^/]+)$/)) && method === "PUT") {
+    return handleAdminEntryFeeTiers(request, runtimeEnv, m[1]);
+  }
+  if (method === "GET" && path === "/api/admin/entry-fee-tiers") {
+    return handleAdminEntryFeeTiers(request, runtimeEnv);
+  }
   if ((method === "GET" || method === "PUT") && path === "/api/admin/settings") return handleAdminSettings(request, runtimeEnv);
   if (method === "GET" && path === "/api/admin/logs") return handleAdminDashboardQueries(request, runtimeEnv, "logs");
   if (method === "GET" && path === "/api/admin/matches") return handleAdminDashboardQueries(request, runtimeEnv, "matches");
@@ -4793,6 +6336,9 @@ export default {
 export {
   IAP_CATALOG,
   AD_REWARD_CONFIG,
+  DEFAULT_ENTRY_FEE_TIERS,
+  computePlayerLevelProgress,
+  serializeEntryFeeTier,
   signJwt,
   verifyJwt,
   computeRoyalGems,
