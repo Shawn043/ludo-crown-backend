@@ -819,10 +819,13 @@ async function verifyAdMobSsvQuery(rawQuery) {
 // HTTP / CORS / ERROR UTILITIES
 // ---------------------------------------------------------------------------
 class HttpError extends Error {
-  constructor(status, message, code = "") {
+  constructor(status, message, code = "", extras = null) {
     super(message);
     this.status = status;
     this.code = code || `HTTP_${status}`;
+    if (extras && typeof extras === "object") {
+      Object.assign(this, extras);
+    }
   }
 }
 
@@ -972,12 +975,18 @@ function serializeWallet(walletRow, userRow = null) {
 
 function serializeRoom(row) {
   if (!row) return null;
+  const resolvedStatus =
+    Number(row.maintenance_interrupted) === 1 || row.status === "MAINTENANCE_INTERRUPTED"
+      ? "MAINTENANCE_INTERRUPTED"
+      : row.status;
   return {
     id: row.id,
     roomCode: row.room_code,
     hostUid: row.host_uid,
     visibility: row.visibility,
-    status: row.status,
+    status: resolvedStatus,
+    maintenanceInterrupted: Number(row.maintenance_interrupted || 0) === 1,
+    interruptedReason: String(row.interrupted_reason || ""),
     maxPlayers: Number(row.max_players),
     entryFee: Number(row.entry_fee),
     prizePool: Number(row.prize_pool),
@@ -1126,6 +1135,30 @@ async function ensureMaintenanceSettingsSchema(db) {
     if (cols.size > 0 && !cols.has("maintenance_message")) {
       await db.prepare("ALTER TABLE game_settings ADD COLUMN maintenance_message TEXT NOT NULL DEFAULT ''").run();
     }
+    if (cols.size > 0 && !cols.has("maintenance_title")) {
+      await db.prepare("ALTER TABLE game_settings ADD COLUMN maintenance_title TEXT NOT NULL DEFAULT 'SERVER MAINTENANCE'").run();
+    }
+    if (cols.size > 0 && !cols.has("maintenance_description")) {
+      await db.prepare("ALTER TABLE game_settings ADD COLUMN maintenance_description TEXT NOT NULL DEFAULT ''").run();
+    }
+    if (cols.size > 0 && !cols.has("maintenance_started_at_epoch_ms")) {
+      await db.prepare("ALTER TABLE game_settings ADD COLUMN maintenance_started_at_epoch_ms INTEGER NOT NULL DEFAULT 0").run();
+    }
+    if (cols.size > 0 && !cols.has("maintenance_end_epoch_ms")) {
+      await db.prepare("ALTER TABLE game_settings ADD COLUMN maintenance_end_epoch_ms INTEGER NOT NULL DEFAULT 0").run();
+    }
+  } catch {
+    // Ignore if legacy test mock or columns already exist
+  }
+  try {
+    const roomInfo = await db.prepare("PRAGMA table_info(rooms)").all();
+    const roomCols = new Set((roomInfo.results || []).map((c) => String(c.name || "").toLowerCase()));
+    if (roomCols.size > 0 && !roomCols.has("maintenance_interrupted")) {
+      await db.prepare("ALTER TABLE rooms ADD COLUMN maintenance_interrupted INTEGER NOT NULL DEFAULT 0").run();
+    }
+    if (roomCols.size > 0 && !roomCols.has("interrupted_reason")) {
+      await db.prepare("ALTER TABLE rooms ADD COLUMN interrupted_reason TEXT NOT NULL DEFAULT ''").run();
+    }
   } catch {
     // Ignore if legacy test mock or columns already exist
   }
@@ -1150,8 +1183,139 @@ async function getSettings(db) {
     maintenance_mode: 0,
     maintenance_estimated_minutes: 150,
     maintenance_message: "",
+    maintenance_title: "SERVER MAINTENANCE",
+    maintenance_description: "",
+    maintenance_started_at_epoch_ms: 0,
+    maintenance_end_epoch_ms: 0,
     updated_at: 0,
   };
+}
+
+function serializeMaintenanceState(settings, now = Date.now()) {
+  const active = Number(settings?.maintenance_mode) === 1;
+  const estimatedMinutes = clamp(settings?.maintenance_estimated_minutes ?? 150, 1, 43_200);
+  const startedAtEpochMs = Math.max(0, Math.trunc(Number(settings?.maintenance_started_at_epoch_ms || 0)));
+  let endEpochMs = Math.max(0, Math.trunc(Number(settings?.maintenance_end_epoch_ms || 0)));
+  if (active && endEpochMs === 0 && startedAtEpochMs > 0) {
+    endEpochMs = startedAtEpochMs + estimatedMinutes * 60_000;
+  }
+  return {
+    active,
+    maintenanceMode: active,
+    title: String(settings?.maintenance_title || "").trim() || "SERVER MAINTENANCE",
+    description: String(settings?.maintenance_description || ""),
+    notice: String(settings?.maintenance_message || ""),
+    message: String(settings?.maintenance_message || ""),
+    startedAtEpochMs,
+    endEpochMs,
+    estimatedMinutes,
+    serverTimeMs: now,
+    updatedAt: Number(settings?.updated_at || 0),
+  };
+}
+
+async function assertMaintenanceNotActive(db, auth = null) {
+  if (auth?.isAdmin) return null;
+  const settings = await getSettings(db);
+  if (Number(settings.maintenance_mode) === 1) {
+    const maintenance = serializeMaintenanceState(settings, Date.now());
+    throw new HttpError(
+      503,
+      maintenance.description || maintenance.notice || "Servers are currently undergoing scheduled maintenance.",
+      "SERVER_MAINTENANCE",
+      { maintenance }
+    );
+  }
+  return settings;
+}
+
+async function interruptRoomForMaintenanceInDb(db, room, now = Date.now(), reason = "Server maintenance started") {
+  if (!room) return { interrupted: false, room: null };
+  const currentStatus = String(room.status || "").toUpperCase();
+  if (currentStatus === "FINISHED") {
+    return { interrupted: false, room };
+  }
+  if (!["WAITING", "PLAYING"].includes(currentStatus) && Number(room.maintenance_interrupted) !== 1) {
+    return { interrupted: false, room };
+  }
+
+  const safeReason = String(reason || "Server maintenance started").slice(0, 140);
+  const actionText = "Match paused for server maintenance – entry refunded";
+  if (["WAITING", "PLAYING"].includes(currentStatus)) {
+    try {
+      await db
+        .prepare(
+          `UPDATE rooms SET
+            status = 'MAINTENANCE_INTERRUPTED',
+            maintenance_interrupted = 1,
+            interrupted_reason = ?,
+            turn_phase = 'GAME_OVER',
+            consecutive_sixes = 0,
+            winner_uid = '',
+            winner_name = '',
+            last_action_text = ?,
+            version = version + 1,
+            updated_at = ?
+           WHERE id = ? AND status IN ('WAITING', 'PLAYING')`
+        )
+        .bind(safeReason, actionText, now, room.id)
+        .run();
+    } catch {
+      // Fallback for legacy D1 schemas whose CHECK constraint predates 'MAINTENANCE_INTERRUPTED'
+      await db
+        .prepare(
+          `UPDATE rooms SET
+            status = 'CANCELLED',
+            maintenance_interrupted = 1,
+            interrupted_reason = ?,
+            turn_phase = 'GAME_OVER',
+            consecutive_sixes = 0,
+            winner_uid = '',
+            winner_name = '',
+            last_action_text = ?,
+            version = version + 1,
+            updated_at = ?
+           WHERE id = ? AND status IN ('WAITING', 'PLAYING')`
+        )
+        .bind(safeReason, actionText, now, room.id)
+        .run();
+    }
+  }
+
+  const fee = Math.max(0, Math.trunc(Number(room.entry_fee || 0)));
+  if (fee > 0) {
+    const members = JSON.parse(room.member_uids_json || "[]");
+    const forfeited = new Set(JSON.parse(room.forfeited_uids_json || "[]"));
+    for (const uid of members) {
+      if (forfeited.has(uid)) continue;
+      const maintTxId = `maint_refund_${room.id}_${uid}`;
+      const waitTxId = `refund_${room.id}_${uid}`;
+      const existingRefund = await db
+        .prepare("SELECT id FROM transactions WHERE id IN (?, ?) LIMIT 1")
+        .bind(maintTxId, waitTxId)
+        .first();
+      if (existingRefund) continue;
+      const entryTx = await db
+        .prepare("SELECT id FROM transactions WHERE id = ? OR (reference_id = ? AND user_id = ? AND kind = 'MATCH_ENTRY') LIMIT 1")
+        .bind(`entry_${room.id}_${uid}`, room.id, uid)
+        .first();
+      if (entryTx) {
+        await applyAtomicEconomyUpdate(db, {
+          userId: uid,
+          coinDelta: fee,
+          txId: maintTxId,
+          txKind: "MATCH_REFUND",
+          txCurrency: "COINS",
+          txAmount: fee,
+          txDescription: `Maintenance refund (Room #${room.room_code})`,
+          referenceId: room.id,
+        });
+      }
+    }
+  }
+
+  const updated = await db.prepare("SELECT * FROM rooms WHERE id = ?").bind(room.id).first();
+  return { interrupted: true, room: updated };
 }
 
 async function ensureUserBootstrap(db, identity, settings) {
@@ -1429,12 +1593,15 @@ async function handleGoogleAuth(request, env) {
     env.JWT_SECRET
   );
 
+  const now = Date.now();
   return jsonResponse(
     {
       token,
       created,
       isAdmin: adminInfo.isAdmin,
       role: adminInfo.role,
+      serverTimeMs: now,
+      maintenance: serializeMaintenanceState(settings, now),
       user: serializeUser(user, wallet),
       wallet: serializeWallet(wallet, user),
     },
@@ -1459,12 +1626,15 @@ async function handleFirebaseAuth(request, env) {
     env.JWT_SECRET
   );
 
+  const now = Date.now();
   return jsonResponse(
     {
       token,
       created,
       isAdmin: adminInfo.isAdmin,
       role: adminInfo.role,
+      serverTimeMs: now,
+      maintenance: serializeMaintenanceState(settings, now),
       user: serializeUser(user, wallet),
       wallet: serializeWallet(wallet, user),
     },
@@ -1482,12 +1652,16 @@ async function handleGetSession(request, env) {
   const prefs = await env.DB.prepare("SELECT * FROM notification_preferences WHERE user_id = ?")
     .bind(auth.uid)
     .first();
+  const settings = await getSettings(env.DB);
+  const now = Date.now();
 
   return jsonResponse(
     {
       uid: auth.uid,
       isAdmin: auth.isAdmin,
       role: auth.role,
+      serverTimeMs: now,
+      maintenance: serializeMaintenanceState(settings, now),
       user: serializeUser(auth.user, wallet),
       wallet: serializeWallet(wallet, auth.user),
       notificationPreferences: prefs || null,
@@ -1584,8 +1758,12 @@ async function handleGetWalletAndHistory(request, env) {
   const matches = await env.DB.prepare("SELECT * FROM user_match_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 30")
     .bind(auth.uid)
     .all();
+  const settings = await getSettings(env.DB);
+  const now = Date.now();
   return jsonResponse(
     {
+      serverTimeMs: now,
+      maintenance: serializeMaintenanceState(settings, now),
       wallet: serializeWallet(wallet, auth.user),
       user: serializeUser(auth.user, wallet),
       transactions: txs.results || [],
@@ -1601,6 +1779,7 @@ async function handleGetWalletAndHistory(request, env) {
 async function handleClaimDailyReward(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const today = utcEpochDay();
   if (Number(auth.user.last_daily_claim_epoch_day) >= today) {
     throw new HttpError(409, "Daily reward already claimed today", "ALREADY_CLAIMED");
@@ -1659,6 +1838,7 @@ async function handleClaimDailyReward(request, env) {
 async function handleClaimSpinReward(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   let slotId = String(body.slotId || "").trim();
   if (!slotId && body.rewardAmount !== undefined) {
@@ -1722,6 +1902,7 @@ async function handleClaimSpinReward(request, env) {
 async function handleClaimEventReward(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   let rewardKey = String(body.rewardKey || "").trim();
   if (!rewardKey && body.tier !== undefined) {
@@ -1847,6 +2028,7 @@ async function handleAdMobSsvCallback(request, env) {
 async function handleClaimAdReward(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const rewardType = String(body.rewardType || "").trim();
   const clientClaimId = String(body.claimId || "").trim().slice(0, 96);
@@ -1899,7 +2081,7 @@ async function handleClaimAdReward(request, env) {
       throw new HttpError(409, "Claim the 500 Coins reward first to unlock 200 Coins");
     }
     const countToday = Number(auth.user.ad_coin_epoch_day) === today ? Number(auth.user.ad_coin_claims_today) : 0;
-    if (countToday >= cfg.dailyLimit) throw new HttpError(429, "All 4 Ã— 200 Coins rewards claimed today (4/day)");
+    if (countToday >= cfg.dailyLimit) throw new HttpError(429, "All 4 × 200 Coins rewards claimed today (4/day)");
     extraUserSets.ad_coin_epoch_day = today;
     extraUserSets.ad_coin_claims_today = countToday + 1;
   } else if (rewardType === "FREE_DIAMONDS") {
@@ -1967,6 +2149,7 @@ async function handleClaimAdReward(request, env) {
 async function handleIapFulfill(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const productId = String(body.productId || "").trim();
   const purchaseToken = String(body.purchaseToken || "").trim();
@@ -2097,6 +2280,7 @@ async function handleGetDiceCatalog(request, env) {
 async function handlePurchaseDice(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const diceId = String(body.diceId || "").trim();
   if (!diceId) throw new HttpError(400, "diceId is required");
@@ -2160,6 +2344,7 @@ async function handlePurchaseDice(request, env) {
 async function handleEquipDice(request, env, unequip = false) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   let targetDice = "classic_white";
   if (!unequip) {
     const body = await readJsonBody(request);
@@ -2609,6 +2794,7 @@ async function handleUpdateCloudProgress(request, env) {
 async function handleUnlockAvatar(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const avatarId = String(body.avatarId || "").trim().slice(0, 40);
   const equip = Boolean(body.equip);
@@ -2706,6 +2892,7 @@ async function handleUnlockAvatar(request, env) {
 async function handleUnlockBoard(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const boardId = String(body.boardId || "").trim().toUpperCase().slice(0, 40);
   const equip = Boolean(body.equip);
@@ -2901,11 +3088,19 @@ async function handleGetLeaderboard(request, env) {
   );
 }
 
-async function handleGetGameSettings(request, env) {
+async function handleGetMaintenanceStatus(request, env) {
+  const db = requireDatabase(env);
+  const settings = await getSettings(db);
+  return jsonResponse(serializeMaintenanceState(settings, Date.now()), 200, request, env);
+}
+
+async function handleGetGameSettings(request, env, extraFields = {}) {
   const auth = await requireAuth(request, env);
   const settings = await getSettings(env.DB);
   const tierRows = await getEntryFeeTiers(env.DB, { includeDisabled: false });
   const levelProgress = computePlayerLevelProgress(auth.user);
+  const now = Date.now();
+  const maint = serializeMaintenanceState(settings, now);
   return jsonResponse(
     {
       startingCoins: Number(settings.starting_coins),
@@ -2915,11 +3110,18 @@ async function handleGetGameSettings(request, env) {
       commissionPercent: Number(settings.commission_percent),
       rankShares3P: JSON.parse(settings.rank_shares_3p_json || "[70,30,0]"),
       rankShares4P: normalize4PShares(JSON.parse(settings.rank_shares_4p_json || "[70,15,10,5]")),
-      maintenanceMode: Number(settings.maintenance_mode) === 1,
-      maintenanceEstimatedMinutes: clamp(settings.maintenance_estimated_minutes ?? 150, 1, 43_200),
-      maintenanceMessage: String(settings.maintenance_message || ""),
+      maintenanceMode: maint.maintenanceMode,
+      maintenanceEstimatedMinutes: maint.estimatedMinutes,
+      maintenanceMessage: maint.notice,
+      maintenanceTitle: maint.title,
+      maintenanceDescription: maint.description,
+      maintenanceStartedAtEpochMs: maint.startedAtEpochMs,
+      maintenanceEndEpochMs: maint.endEpochMs,
+      maintenance: maint,
+      serverTimeMs: now,
       entryFeeTiers: tierRows.map((r) => serializeEntryFeeTier(r, levelProgress.level, Number(auth.user.coins))),
       updatedAt: Number(settings.updated_at),
+      ...extraFields,
     },
     200,
     request,
@@ -3092,6 +3294,7 @@ async function handleListTournaments(request, env) {
 async function handleJoinTournament(request, env, tournamentId, join = true) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const t = await env.DB.prepare("SELECT * FROM tournaments WHERE id = ?").bind(tournamentId).first();
   if (!t) throw new HttpError(404, "Tournament not found");
   if (t.status !== "UPCOMING" && t.status !== "ACTIVE") {
@@ -3196,11 +3399,9 @@ function generateRoomCode() {
 async function handleCreateRoom(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const settings = await getSettings(env.DB);
-  if (Number(settings.maintenance_mode) === 1 && !auth.isAdmin) {
-    throw new HttpError(503, "Servers are currently in maintenance mode");
-  }
 
   // STRICT SECURITY: Never allow client-submitted custom entry fees, reward overrides, or level claims
   if (
@@ -3309,6 +3510,7 @@ async function handleCreateRoom(request, env) {
 async function handleJoinRoom(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const roomIdParam = String(body.roomId || "").trim();
   const roomCodeParam = String(body.roomCode || "").trim().toUpperCase();
@@ -3434,7 +3636,7 @@ async function handleJoinRoom(request, env) {
     }
     const roomBatchResult = ecoRes.batchResults?.[ecoRes.batchResults.length - 1];
     if (!roomBatchResult?.meta || roomBatchResult.meta.changes !== 1) {
-      // Room version changed concurrently â€” immediately refund atomically so coins are never lost
+      // Room version changed concurrently — immediately refund atomically so coins are never lost
       await applyAtomicEconomyUpdate(env.DB, {
         userId: auth.uid,
         coinDelta: entryFee,
@@ -3461,6 +3663,7 @@ async function handleJoinRoom(request, env) {
 async function handleRoomStateUpdate(request, env, roomId, action) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
+  await assertMaintenanceNotActive(env.DB, auth);
   const body = await readJsonBody(request);
   const room = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(roomId).first();
   if (!room) throw new HttpError(404, "Room not found");
@@ -3503,7 +3706,7 @@ async function handleRoomStateUpdate(request, env, roomId, action) {
     if (nextSixes >= 3) {
       turnPhase = "ROLL";
       nextTurnIndex = (nextTurnIndex + 1) % members.length;
-      nextActionText = `${auth.user.username} rolled three 6s â€” turn forfeited!`;
+      nextActionText = `${auth.user.username} rolled three 6s — turn forfeited!`;
     }
     const res = await env.DB.prepare(
       `UPDATE rooms SET dice_value = ?, consecutive_sixes = ?, turn_phase = ?, current_turn_index = ?,
@@ -3628,8 +3831,8 @@ async function handleLeaveRoom(request, env, roomId) {
         const winnerUid = finalFinished[0] || "";
         const winnerName = String(names[winnerUid] || "Champion").slice(0, 40);
         const actionText = curMembers.length <= 2
-          ? `${leaverName} left â€“ ${winnerName} wins!`
-          : `${leaverName} left â€“ ${winnerName} is the last player standing!`;
+          ? `${leaverName} left – ${winnerName} wins!`
+          : `${leaverName} left – ${winnerName} is the last player standing!`;
         res = await env.DB.prepare(
           `UPDATE rooms SET forfeited_uids_json = ?, finished_uids_json = ?, status = 'FINISHED', turn_phase = 'GAME_OVER',
            dice_value = 0, consecutive_sixes = 0, winner_uid = ?, winner_name = ?, last_action_text = ?,
@@ -3672,7 +3875,7 @@ async function handleLeaveRoom(request, env, roomId) {
             nextPhase,
             nextDice,
             nextSixes,
-            `${leaverName} left â€“ match continues!`.slice(0, 140),
+            `${leaverName} left – match continues!`.slice(0, 140),
             now,
             roomId,
             Number(latest.version)
@@ -3685,7 +3888,7 @@ async function handleLeaveRoom(request, env, roomId) {
       }
     }
 
-    if (!applied) throw new HttpError(409, "Concurrent leave conflict â€” please retry");
+    if (!applied) throw new HttpError(409, "Concurrent leave conflict — please retry");
 
     // Idempotent quitter loss & capped forfeit penalty recording (never double-deducts entry fee)
     const histId = `match_room_${roomId}_${auth.uid}`;
@@ -3731,6 +3934,44 @@ async function handleLeaveRoom(request, env, roomId) {
   return jsonResponse({ room: serializeRoom(fresh) }, 200, request, env);
 }
 
+async function handleMaintenanceInterruptRoom(request, env, roomId) {
+  const auth = await requireAuth(request, env);
+  const room = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(roomId).first();
+  if (!room) throw new HttpError(404, "Room not found");
+
+  const members = JSON.parse(room.member_uids_json || "[]");
+  if (!members.includes(auth.uid) && !auth.isAdmin) {
+    throw new HttpError(403, "Not a participant in this room");
+  }
+
+  const settings = await getSettings(env.DB);
+  if (Number(settings.maintenance_mode) !== 1 && !auth.isAdmin) {
+    throw new HttpError(409, "Server maintenance is not currently active", "MAINTENANCE_NOT_ACTIVE");
+  }
+
+  const now = Date.now();
+  const out = await interruptRoomForMaintenanceInDb(
+    env.DB,
+    room,
+    now,
+    "Server maintenance interrupted active match"
+  );
+  const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+  const wallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+  return jsonResponse(
+    {
+      interrupted: out.interrupted,
+      room: serializeRoom(out.room || room),
+      maintenance: serializeMaintenanceState(settings, now),
+      user: serializeUser(freshUser || auth.user, wallet),
+      wallet: serializeWallet(wallet, freshUser || auth.user),
+    },
+    200,
+    request,
+    env
+  );
+}
+
 async function handleRecordMatchOutcome(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
@@ -3739,7 +3980,7 @@ async function handleRecordMatchOutcome(request, env) {
   const matchStatus = String(body.matchStatus || body.status || "FINISHED").trim().toUpperCase();
   const rawOutcome = String(body.outcome || "").trim().toUpperCase();
   if (
-    ["CANCELLED", "ABANDONED", "INCOMPLETE", "VOID", "WAITING"].includes(matchStatus) ||
+    ["CANCELLED", "ABANDONED", "INCOMPLETE", "VOID", "WAITING", "MAINTENANCE_INTERRUPTED"].includes(matchStatus) ||
     ["CANCELLED", "ABANDONED", "INCOMPLETE", "VOID"].includes(rawOutcome)
   ) {
     throw new HttpError(400, "Cancelled or incomplete matches cannot be recorded", "UNVERIFIED_MATCH");
@@ -3753,6 +3994,20 @@ async function handleRecordMatchOutcome(request, env) {
   const roomId = String(body.roomId || "").trim();
   const opponentsSummary = String(body.opponentsSummary || "").slice(0, 120);
   if (!matchId) throw new HttpError(400, "matchId is required");
+
+  // During maintenance, block new match outcome claims except when flushing a legitimately FINISHED online room.
+  if (!auth.isAdmin) {
+    let allowFinishedFlush = false;
+    if ((mode === "ONLINE_PUBLIC" || mode === "ONLINE_PRIVATE") && roomId) {
+      const checkRoom = await env.DB.prepare("SELECT status, maintenance_interrupted FROM rooms WHERE id = ?").bind(roomId).first();
+      if (checkRoom && String(checkRoom.status || "").toUpperCase() === "FINISHED" && Number(checkRoom.maintenance_interrupted || 0) !== 1) {
+        allowFinishedFlush = true;
+      }
+    }
+    if (!allowFinishedFlush) {
+      await assertMaintenanceNotActive(env.DB, auth);
+    }
+  }
 
   const histId = `match_${matchId}_${auth.uid}`;
   const existing = await env.DB.prepare("SELECT id FROM user_match_history WHERE id = ?").bind(histId).first();
@@ -4973,7 +5228,7 @@ async function handleAdminAdjustWallet(request, env, targetUid) {
       tabGroup: "WALLET",
       ctaText: "Open Wallet",
       deepLinkTarget: "WALLET",
-      rewardInfo: parts.join(" â€¢ "),
+      rewardInfo: parts.join(" • "),
       priority: "HIGH",
     });
   }
@@ -5126,22 +5381,55 @@ async function handleAdminSettings(request, env) {
     });
     nextDefaultFee = Number(validatedTier.entry_fee);
   }
-  const nextMaintMins = clamp(
-    body.maintenanceEstimatedMinutes ?? current.maintenance_estimated_minutes ?? 150,
-    1,
-    43_200
-  );
+  const nextMaintMode = body.maintenanceMode ? 1 : 0;
+  const now = Date.now();
   const nextMaintMessage =
     body.maintenanceMessage !== undefined && body.maintenanceMessage !== null
       ? String(body.maintenanceMessage).trim().slice(0, 240)
       : String(current.maintenance_message || "");
-  const now = Date.now();
+  const nextMaintTitle =
+    body.maintenanceTitle !== undefined && body.maintenanceTitle !== null
+      ? String(body.maintenanceTitle).trim().slice(0, 80) || "SERVER MAINTENANCE"
+      : String(current.maintenance_title || "SERVER MAINTENANCE");
+  const nextMaintDesc =
+    body.maintenanceDescription !== undefined && body.maintenanceDescription !== null
+      ? String(body.maintenanceDescription).trim().slice(0, 240)
+      : String(current.maintenance_description || "");
+
+  let nextStartedAt = 0;
+  let nextEndEpochMs = 0;
+  let nextMaintMins = clamp(
+    body.maintenanceEstimatedMinutes ?? current.maintenance_estimated_minutes ?? 150,
+    1,
+    43_200
+  );
+
+  if (nextMaintMode === 1) {
+    const reqStarted = Math.max(0, Math.trunc(Number(body.maintenanceStartedAtEpochMs || 0)));
+    const curStarted = Math.max(0, Math.trunc(Number(current.maintenance_started_at_epoch_ms || 0)));
+    nextStartedAt = reqStarted > 0 ? reqStarted : (Number(current.maintenance_mode) === 1 && curStarted > 0 ? curStarted : now);
+    const reqEnd = Math.max(0, Math.trunc(Number(body.maintenanceEndEpochMs || 0)));
+    if (reqEnd > 0) {
+      nextEndEpochMs = reqEnd;
+      if (reqEnd > nextStartedAt) {
+        nextMaintMins = clamp(Math.ceil((reqEnd - nextStartedAt) / 60_000), 1, 43_200);
+      }
+    } else {
+      nextEndEpochMs = nextStartedAt + nextMaintMins * 60_000;
+    }
+  } else {
+    nextStartedAt = 0;
+    nextEndEpochMs = 0;
+  }
+
   await env.DB.prepare(
     `UPDATE game_settings SET
       starting_coins = ?, daily_reward_coins = ?, win_reward_coins = ?,
       entry_fee_default = ?, commission_percent = ?,
       rank_shares_3p_json = ?, rank_shares_4p_json = ?,
-      maintenance_mode = ?, maintenance_estimated_minutes = ?, maintenance_message = ?, updated_at = ?
+      maintenance_mode = ?, maintenance_estimated_minutes = ?, maintenance_message = ?,
+      maintenance_title = ?, maintenance_description = ?,
+      maintenance_started_at_epoch_ms = ?, maintenance_end_epoch_ms = ?, updated_at = ?
      WHERE config_id = 'gameSettings'`
   )
     .bind(
@@ -5152,14 +5440,46 @@ async function handleAdminSettings(request, env) {
       clamp(body.commissionPercent ?? current.commission_percent, 0, 50),
       JSON.stringify(Array.isArray(body.rankShares3P) ? body.rankShares3P : JSON.parse(current.rank_shares_3p_json)),
       JSON.stringify(Array.isArray(body.rankShares4P) ? body.rankShares4P : JSON.parse(current.rank_shares_4p_json)),
-      body.maintenanceMode ? 1 : 0,
+      nextMaintMode,
       nextMaintMins,
       nextMaintMessage,
+      nextMaintTitle,
+      nextMaintDesc,
+      nextStartedAt,
+      nextEndEpochMs,
       now
     )
     .run();
-  await writeAdminAuditLog(env.DB, adminAuth, "UPDATE_GAME_SETTINGS", "gameSettings", "Config", `Updated global economy (defaultFee=${nextDefaultFee}, maint=${body.maintenanceMode ? 1 : 0}, mins=${nextMaintMins})`);
-  return handleGetGameSettings(request, env);
+
+  let interruptedRoomsCount = 0;
+  if (nextMaintMode === 1 && Number(current.maintenance_mode) !== 1) {
+    try {
+      const activeRoomsRes = await env.DB.prepare(
+        "SELECT * FROM rooms WHERE status IN ('WAITING', 'PLAYING') LIMIT 100"
+      ).all();
+      for (const activeRoom of activeRoomsRes.results || []) {
+        const res = await interruptRoomForMaintenanceInDb(
+          env.DB,
+          activeRoom,
+          now,
+          "Server maintenance activated by Admin"
+        );
+        if (res?.interrupted) interruptedRoomsCount += 1;
+      }
+    } catch (err) {
+      console.warn("Maintenance active room interruption sweep warning:", err?.message || err);
+    }
+  }
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "UPDATE_GAME_SETTINGS",
+    "gameSettings",
+    "Config",
+    `Updated global economy (defaultFee=${nextDefaultFee}, maint=${nextMaintMode}, mins=${nextMaintMins}, end=${nextEndEpochMs})`
+  );
+  return handleGetGameSettings(request, env, { interruptedRoomsCount });
 }
 
 async function handleAdminDashboardQueries(request, env, section, paramId = "") {
@@ -5266,7 +5586,7 @@ async function handleAdminTournaments(request, env, tournamentId = "") {
           title,
           adminAuth.uid,
           `Tournament Open: ${title}`,
-          `Entry: ${entryFee} Coins â€¢ Prize Pool: ${prizePool} Coins. ${description}`,
+          `Entry: ${entryFee} Coins • Prize Pool: ${prizePool} Coins. ${description}`,
           `${prizePool} Coins Prize Pool`,
           now,
           now,
@@ -6210,7 +6530,10 @@ async function routeRequest(request, env) {
   if (method === "POST" && path === "/api/avatars/unlock") return handleUnlockAvatar(request, runtimeEnv);
   if (method === "POST" && path === "/api/boards/unlock") return handleUnlockBoard(request, runtimeEnv);
 
-  // Leaderboard, Config, Reports, Tournaments
+  // Leaderboard, Config, Maintenance Status, Reports, Tournaments
+  if (method === "GET" && path === "/api/maintenance/status") {
+    return handleGetMaintenanceStatus(request, runtimeEnv);
+  }
   if (method === "GET" && path === "/api/leaderboard") return handleGetLeaderboard(request, runtimeEnv);
   if (method === "GET" && (path === "/api/config/settings" || path === "/api/settings")) {
     return handleGetGameSettings(request, runtimeEnv);
@@ -6234,6 +6557,9 @@ async function routeRequest(request, env) {
   if ((m = path.match(/^\/api\/rooms\/([^/]+)$/)) && method === "GET") return handleGetRoom(request, runtimeEnv, m[1]);
   if ((m = path.match(/^\/api\/rooms\/([^/]+)\/(start|roll|move|timeout)$/)) && method === "POST") {
     return handleRoomStateUpdate(request, runtimeEnv, m[1], m[2]);
+  }
+  if ((m = path.match(/^\/api\/rooms\/([^/]+)\/maintenance-interrupt$/)) && method === "POST") {
+    return handleMaintenanceInterruptRoom(request, runtimeEnv, m[1]);
   }
   if ((m = path.match(/^\/api\/rooms\/([^/]+)\/leave$/)) && method === "POST") {
     return handleLeaveRoom(request, runtimeEnv, m[1]);
@@ -6321,7 +6647,9 @@ export default {
       return await routeRequest(request, env);
     } catch (err) {
       if (err instanceof HttpError) {
-        return jsonResponse({ error: err.message, code: err.code }, err.status, request, env);
+        const body = { error: err.message, code: err.code };
+        if (err.maintenance) body.maintenance = err.maintenance;
+        return jsonResponse(body, err.status, request, env);
       }
       console.error("Unhandled Worker Error:", err?.stack || err?.message || err);
       return jsonResponse({ error: "Internal server error", code: "INTERNAL_ERROR" }, 500, request, env);
@@ -6339,6 +6667,7 @@ export {
   DEFAULT_ENTRY_FEE_TIERS,
   computePlayerLevelProgress,
   serializeEntryFeeTier,
+  serializeMaintenanceState,
   signJwt,
   verifyJwt,
   computeRoyalGems,
