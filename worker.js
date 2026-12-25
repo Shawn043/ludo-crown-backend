@@ -3463,8 +3463,13 @@ async function handleCreateRoom(request, env) {
     ? body.ruleVariant
     : "CLASSIC";
 
-  if (Number(auth.user.coins) < entryFee) {
-    throw new HttpError(400, "Insufficient coins balance", "INSUFFICIENT_COINS");
+  const authCoins = Number(auth.user.coins || 0);
+  if (authCoins < entryFee) {
+    throw new HttpError(
+      400,
+      `Not enough coins for ${entryFee.toLocaleString("en-US")} entry fee (Balance: ${authCoins.toLocaleString("en-US")}).`,
+      "INSUFFICIENT_COINS"
+    );
   }
 
   const roomId = randomId("room");
@@ -3493,7 +3498,7 @@ async function handleCreateRoom(request, env) {
     JSON.stringify({ [auth.uid]: colorSlot }),
     JSON.stringify({ [auth.uid]: auth.user.avatar_id }),
     JSON.stringify({ [auth.uid]: auth.user.country_code }),
-    JSON.stringify({ [auth.uid]: Number(auth.user.coins) - entryFee }),
+    JSON.stringify({ [auth.uid]: Math.max(0, authCoins - entryFee) }),
     JSON.stringify({ [auth.uid]: auth.user.equipped_dice_id }),
     ruleVariant,
     commission,
@@ -3504,7 +3509,7 @@ async function handleCreateRoom(request, env) {
     now
   );
 
-  await applyAtomicEconomyUpdate(env.DB, {
+  const ecoRes = await applyAtomicEconomyUpdate(env.DB, {
     userId: auth.uid,
     coinDelta: -entryFee,
     txId: `entry_${roomId}_${auth.uid}`,
@@ -3517,7 +3522,18 @@ async function handleCreateRoom(request, env) {
   });
 
   const roomRow = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(roomId).first();
-  return jsonResponse({ room: serializeRoom(roomRow), tier: serializeEntryFeeTier(tier, playerLevel, Number(auth.user.coins) - entryFee) }, 201, request, env);
+  const postCoins = Number(ecoRes.user?.coins ?? Math.max(0, authCoins - entryFee));
+  return jsonResponse(
+    {
+      room: serializeRoom(roomRow),
+      tier: serializeEntryFeeTier(tier, playerLevel, postCoins),
+      user: serializeUser(ecoRes.user, ecoRes.wallet),
+      wallet: serializeWallet(ecoRes.wallet, ecoRes.user),
+    },
+    201,
+    request,
+    env
+  );
 }
 
 async function handleJoinRoom(request, env) {
@@ -3539,7 +3555,17 @@ async function handleJoinRoom(request, env) {
 
   const members = JSON.parse(room.member_uids_json || "[]");
   if (members.includes(auth.uid)) {
-    return jsonResponse({ room: serializeRoom(room) }, 200, request, env);
+    const curWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+    return jsonResponse(
+      {
+        room: serializeRoom(room),
+        user: serializeUser(auth.user, curWallet),
+        wallet: serializeWallet(curWallet, auth.user),
+      },
+      200,
+      request,
+      env
+    );
   }
   if (members.length >= Number(room.max_players)) throw new HttpError(409, "Room is full");
 
@@ -3568,8 +3594,13 @@ async function handleJoinRoom(request, env) {
     );
   }
 
-  if (entryFee > 0 && Number(auth.user.coins) < entryFee) {
-    throw new HttpError(400, "Insufficient coins balance", "INSUFFICIENT_COINS");
+  const authCoins = Number(auth.user.coins || 0);
+  if (entryFee > 0 && authCoins < entryFee) {
+    throw new HttpError(
+      400,
+      `Not enough coins for ${entryFee.toLocaleString("en-US")} entry fee (Balance: ${authCoins.toLocaleString("en-US")}).`,
+      "INSUFFICIENT_COINS"
+    );
   }
 
   // Idempotency guard against concurrent duplicate entry deductions
@@ -3579,7 +3610,18 @@ async function handleJoinRoom(request, env) {
     : null;
   if (existingTx) {
     const latestRoom = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(room.id).first();
-    return jsonResponse({ room: serializeRoom(latestRoom), duplicate: true }, 200, request, env);
+    const curWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+    return jsonResponse(
+      {
+        room: serializeRoom(latestRoom),
+        duplicate: true,
+        user: serializeUser(auth.user, curWallet),
+        wallet: serializeWallet(curWallet, auth.user),
+      },
+      200,
+      request,
+      env
+    );
   }
 
   const playerNames = JSON.parse(room.player_names_json || "{}");
@@ -3597,18 +3639,24 @@ async function handleJoinRoom(request, env) {
   playerColors[auth.uid] = colorSlot;
   playerAvatars[auth.uid] = auth.user.avatar_id;
   playerCountries[auth.uid] = auth.user.country_code;
-  playerCoins[auth.uid] = Math.max(0, Number(auth.user.coins) - entryFee);
+  playerCoins[auth.uid] = Math.max(0, authCoins - entryFee);
   playerDiceSkins[auth.uid] = auth.user.equipped_dice_id;
 
   const now = Date.now();
   const nextPrizePool = Number(room.prize_pool) + entryFee;
+  const shouldAutoStart = body.autoStart === true && members.length >= Number(room.max_players);
+  const nextStatus = shouldAutoStart ? "PLAYING" : "WAITING";
+  const nextActionText = shouldAutoStart
+    ? `${auth.user.username} joined! Match started.`
+    : String(room.last_action_text || "");
   const updateRoomStmt = env.DB.prepare(
     `UPDATE rooms SET
-      prize_pool = ?, member_uids_json = ?, player_names_json = ?, player_colors_json = ?,
+      status = ?, prize_pool = ?, member_uids_json = ?, player_names_json = ?, player_colors_json = ?,
       player_avatars_json = ?, player_countries_json = ?, player_coins_json = ?,
-      player_dice_skins_json = ?, version = version + 1, updated_at = ?
+      player_dice_skins_json = ?, last_action_text = ?, version = version + 1, updated_at = ?
      WHERE id = ? AND version = ? AND status = 'WAITING'`
   ).bind(
+    nextStatus,
     nextPrizePool,
     JSON.stringify(members),
     JSON.stringify(playerNames),
@@ -3617,11 +3665,14 @@ async function handleJoinRoom(request, env) {
     JSON.stringify(playerCountries),
     JSON.stringify(playerCoins),
     JSON.stringify(playerDiceSkins),
+    nextActionText,
     now,
     room.id,
     Number(room.version)
   );
 
+  let updatedUser = auth.user;
+  let updatedWallet = null;
   if (entryFee > 0) {
     // Deduct FIRST with deterministic txId PK and execute conditional room update in same atomic batch
     let ecoRes;
@@ -3641,12 +3692,26 @@ async function handleJoinRoom(request, env) {
       if (String(err?.message || "").includes("UNIQUE constraint")) {
         const latestRoom = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(room.id).first();
         if (latestRoom && JSON.parse(latestRoom.member_uids_json || "[]").includes(auth.uid)) {
-          return jsonResponse({ room: serializeRoom(latestRoom), duplicate: true }, 200, request, env);
+          const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+          const freshWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+          return jsonResponse(
+            {
+              room: serializeRoom(latestRoom),
+              duplicate: true,
+              user: serializeUser(freshUser || auth.user, freshWallet),
+              wallet: serializeWallet(freshWallet, freshUser || auth.user),
+            },
+            200,
+            request,
+            env
+          );
         }
         throw new HttpError(409, "Entry fee already processed for this room", "DUPLICATE_ENTRY");
       }
       throw err;
     }
+    updatedUser = ecoRes.user || auth.user;
+    updatedWallet = ecoRes.wallet;
     const roomBatchResult = ecoRes.batchResults?.[ecoRes.batchResults.length - 1];
     if (!roomBatchResult?.meta || roomBatchResult.meta.changes !== 1) {
       // Room version changed concurrently — immediately refund atomically so coins are never lost
@@ -3667,10 +3732,20 @@ async function handleJoinRoom(request, env) {
     if (!res.meta || res.meta.changes !== 1) {
       throw new HttpError(409, "Room updated concurrently, please retry", "ROOM_CONCURRENCY_CONFLICT");
     }
+    updatedWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
   }
 
   const freshRoom = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(room.id).first();
-  return jsonResponse({ room: serializeRoom(freshRoom) }, 200, request, env);
+  return jsonResponse(
+    {
+      room: serializeRoom(freshRoom),
+      user: serializeUser(updatedUser, updatedWallet),
+      wallet: serializeWallet(updatedWallet, updatedUser),
+    },
+    200,
+    request,
+    env
+  );
 }
 
 async function handleRoomStateUpdate(request, env, roomId, action) {
@@ -3686,8 +3761,22 @@ async function handleRoomStateUpdate(request, env, roomId, action) {
 
   const now = Date.now();
   if (action === "start") {
-    if (room.host_uid !== auth.uid) throw new HttpError(403, "Only host can start the room");
-    if (room.status !== "WAITING") throw new HttpError(409, "Room already started");
+    const canStartAsMember = room.host_uid === auth.uid || members.length >= Number(room.max_players || 2);
+    if (!canStartAsMember) throw new HttpError(403, "Only host can start the room");
+    if (room.status === "PLAYING" || room.status === "FINISHED") {
+      const curWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+      return jsonResponse(
+        {
+          room: serializeRoom(room),
+          user: serializeUser(auth.user, curWallet),
+          wallet: serializeWallet(curWallet, auth.user),
+        },
+        200,
+        request,
+        env
+      );
+    }
+    if (room.status !== "WAITING") throw new HttpError(409, "Room already started or closed");
     if (members.length < 2) throw new HttpError(400, "At least 2 players required");
     const actualPlayers = Math.max(2, Math.min(4, members.length));
     const commission = actualPlayers === 4 ? 0 : clamp(Number(room.commission_percent ?? 5), 0, 50);
@@ -3702,6 +3791,58 @@ async function handleRoomStateUpdate(request, env, roomId, action) {
     )
       .bind(actualPlayers, totalPot, commission, platformFeeAmount, now, roomId, Number(room.version))
       .run();
+  } else if (action === "finish") {
+    if (room.status === "CANCELLED" || room.status === "MAINTENANCE_INTERRUPTED" || Number(room.maintenance_interrupted || 0) === 1) {
+      throw new HttpError(409, "Cancelled or maintenance-interrupted room cannot finish", "ROOM_CLOSED");
+    }
+    if (members.length < 2) throw new HttpError(400, "At least 2 players required to finish match");
+    if (room.status !== "FINISHED") {
+      const existingFinished = JSON.parse(room.finished_uids_json || "[]");
+      const existingForfeited = JSON.parse(room.forfeited_uids_json || "[]");
+      const incomingFinished = Array.isArray(body.finishedUids)
+        ? body.finishedUids.filter((u) => members.includes(u))
+        : existingFinished;
+      const incomingForfeited = Array.isArray(body.forfeitedUids)
+        ? body.forfeitedUids.filter((u) => members.includes(u))
+        : existingForfeited;
+      const requestedWinner = String(body.winnerUid || incomingFinished[0] || room.winner_uid || "").trim();
+      if (!requestedWinner || !members.includes(requestedWinner)) {
+        throw new HttpError(400, "Valid winnerUid participant is required", "INVALID_WINNER");
+      }
+      if (incomingForfeited.includes(requestedWinner)) {
+        throw new HttpError(403, "Forfeited player cannot be recorded as winner");
+      }
+      const names = JSON.parse(room.player_names_json || "{}");
+      const winnerName = String(body.winnerName || names[requestedWinner] || room.winner_name || "Winner").slice(0, 40);
+      const actualPlayers = clamp(Number(body.playerCount || members.length || room.max_players), 2, 4);
+      const commission = actualPlayers === 4 ? 0 : clamp(Number(room.commission_percent ?? 5), 0, 50);
+      const totalPot = Number(room.entry_fee || 0) * actualPlayers;
+      const platformFeeAmount = actualPlayers === 4 ? 0 : Math.floor((totalPot * commission) / 100);
+      const finalFinished = Array.from(new Set([requestedWinner, ...incomingFinished]));
+
+      await env.DB.prepare(
+        `UPDATE rooms SET
+          status = 'FINISHED', max_players = ?, prize_pool = ?, commission_percent = ?, platform_fee_amount = ?,
+          turn_phase = 'GAME_OVER', finished_uids_json = ?, forfeited_uids_json = ?,
+          winner_uid = ?, winner_name = ?, last_action_text = ?,
+          version = version + 1, updated_at = ?
+         WHERE id = ? AND status IN ('WAITING', 'PLAYING')`
+      )
+        .bind(
+          actualPlayers,
+          totalPot,
+          commission,
+          platformFeeAmount,
+          JSON.stringify(finalFinished),
+          JSON.stringify(incomingForfeited),
+          requestedWinner,
+          winnerName,
+          String(body.lastActionText || `${winnerName} wins the match!`).slice(0, 140),
+          now,
+          roomId
+        )
+        .run();
+    }
   } else if (action === "roll") {
     if (room.status !== "PLAYING" || room.turn_phase !== "ROLL") {
       throw new HttpError(409, "Not in ROLL phase");
@@ -3769,7 +3910,18 @@ async function handleRoomStateUpdate(request, env, roomId, action) {
   }
 
   const fresh = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(roomId).first();
-  return jsonResponse({ room: serializeRoom(fresh) }, 200, request, env);
+  const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+  const freshWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+  return jsonResponse(
+    {
+      room: serializeRoom(fresh),
+      user: serializeUser(freshUser || auth.user, freshWallet),
+      wallet: serializeWallet(freshWallet, freshUser || auth.user),
+    },
+    200,
+    request,
+    env
+  );
 }
 
 async function handleLeaveRoom(request, env, roomId) {
@@ -3944,7 +4096,18 @@ async function handleLeaveRoom(request, env, roomId) {
   }
 
   const fresh = await env.DB.prepare("SELECT * FROM rooms WHERE id = ?").bind(roomId).first();
-  return jsonResponse({ room: serializeRoom(fresh) }, 200, request, env);
+  const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+  const freshWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+  return jsonResponse(
+    {
+      room: serializeRoom(fresh),
+      user: serializeUser(freshUser || auth.user, freshWallet),
+      wallet: serializeWallet(freshWallet, freshUser || auth.user),
+    },
+    200,
+    request,
+    env
+  );
 }
 
 async function handleMaintenanceInterruptRoom(request, env, roomId) {
@@ -6858,7 +7021,7 @@ async function routeRequest(request, env) {
   if (method === "POST" && path === "/api/rooms") return handleCreateRoom(request, runtimeEnv);
   if (method === "POST" && path === "/api/rooms/join") return handleJoinRoom(request, runtimeEnv);
   if ((m = path.match(/^\/api\/rooms\/([^/]+)$/)) && method === "GET") return handleGetRoom(request, runtimeEnv, m[1]);
-  if ((m = path.match(/^\/api\/rooms\/([^/]+)\/(start|roll|move|timeout)$/)) && method === "POST") {
+  if ((m = path.match(/^\/api\/rooms\/([^/]+)\/(start|roll|move|timeout|finish)$/)) && method === "POST") {
     return handleRoomStateUpdate(request, runtimeEnv, m[1], m[2]);
   }
   if ((m = path.match(/^\/api\/rooms\/([^/]+)\/maintenance-interrupt$/)) && method === "POST") {
