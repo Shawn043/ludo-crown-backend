@@ -16,6 +16,9 @@
 
 const DEFAULT_BOOTSTRAP_ADMIN = "mdm683535@gmail.com";
 const DEFAULT_FIREBASE_PROJECT_ID = "gen-lang-client-0983345246";
+const DEFAULT_FIREBASE_DATABASE_ID = "ai-studio-android-ludocrow-fd4f5d49-9414-4dc9-bf16-411739dc5c0c";
+const FIRESTORE_OAUTH_SCOPE = "https://www.googleapis.com/auth/datastore";
+const firestoreTokenCache = new Map();
 const MAX_COINS = 10_000_000_000;
 const MAX_GEMS = 10_000_000;
 const MAX_ADMIN_COIN_DELTA = 1_000_000;
@@ -3367,11 +3370,21 @@ async function handleListRooms(request, env, mode) {
     ).all();
     return jsonResponse({ rooms: (rows.results || []).map(serializeRoom) }, 200, request, env);
   }
+  const likePattern = `%"${String(auth.uid || "").replace(/[%_\\]/g, "")}"%`;
   const rows = await env.DB.prepare(
-    "SELECT * FROM rooms WHERE status IN ('WAITING', 'PLAYING') ORDER BY updated_at DESC LIMIT 40"
-  ).all();
+    "SELECT * FROM rooms WHERE status IN ('WAITING', 'PLAYING') AND member_uids_json LIKE ? ORDER BY updated_at DESC LIMIT 40"
+  )
+    .bind(likePattern)
+    .all();
   const mine = (rows.results || [])
-    .filter((r) => JSON.parse(r.member_uids_json || "[]").includes(auth.uid))
+    .filter((r) => {
+      try {
+        const members = JSON.parse(r.member_uids_json || "[]");
+        return Array.isArray(members) && members.includes(auth.uid);
+      } catch {
+        return false;
+      }
+    })
     .map(serializeRoom);
   return jsonResponse({ rooms: mine }, 200, request, env);
 }
@@ -4454,8 +4467,295 @@ async function getFcmAccessToken(env, { forceRefresh = false } = {}) {
   return { accessToken: data.access_token, projectId: sa.projectId };
 }
 
+function classifyBackendError(err, httpStatus = 0) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  if (httpStatus === 401 || msg.includes("unauthenticated") || msg.includes("invalid token") || msg.includes("token expired")) {
+    return "unauthenticated";
+  }
+  if (httpStatus === 403 || msg.includes("permission_denied") || msg.includes("permission-denied") || msg.includes("insufficient permission") || msg.includes("missing or insufficient")) {
+    return "permission-denied";
+  }
+  if (httpStatus === 404 || msg.includes("not_found") || msg.includes("not-found") || msg.includes("not found")) {
+    return "not-found";
+  }
+  if (httpStatus === 503 || httpStatus === 502 || httpStatus === 504 || msg.includes("unavailable") || msg.includes("timeout")) {
+    return "unavailable";
+  }
+  if (msg.includes("network") || msg.includes("failed to fetch") || msg.includes("econn") || msg.includes("enotfound")) {
+    return "network-error";
+  }
+  if (msg.includes("not configured") || msg.includes("missing") || msg.includes("invalid_grant") || msg.includes("invalid private key")) {
+    return "invalid-configuration";
+  }
+  return "unknown";
+}
+
+async function getFirestoreAccessToken(env, { forceRefresh = false } = {}) {
+  const sa = parseFcmServiceAccount(env);
+  if (!sa) return null;
+  const cacheKey = `${sa.projectId}:${sa.clientEmail}:datastore`;
+  const nowMs = Date.now();
+  const cached = firestoreTokenCache.get(cacheKey);
+  if (!forceRefresh && cached && cached.expiresAtMs - 60_000 > nowMs) {
+    return { accessToken: cached.accessToken, projectId: sa.projectId };
+  }
+
+  const fetchImpl = typeof env.__FIRESTORE_FETCH__ === "function" ? env.__FIRESTORE_FETCH__ : fetch;
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + 3600;
+  const header = { alg: "RS256", typ: "JWT" };
+  const claim = {
+    iss: sa.clientEmail,
+    scope: FIRESTORE_OAUTH_SCOPE,
+    aud: FCM_TOKEN_URL,
+    iat,
+    exp,
+  };
+  const signingInput = `${base64UrlEncodeJson(header)}.${base64UrlEncodeJson(claim)}`;
+  const key = await importFcmPrivateKey(sa.privateKey);
+  const sig = new Uint8Array(
+    await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, textEncoder.encode(signingInput))
+  );
+  const assertion = `${signingInput}.${base64UrlEncodeBytes(sig)}`;
+
+  const formBody = new URLSearchParams({
+    grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    assertion,
+  }).toString();
+
+  const resp = await fetchImpl(FCM_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: formBody,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.access_token) {
+    const errMsg = data.error_description || data.error || `OAuth2 HTTP ${resp.status}`;
+    const err = new Error(`Firestore OAuth2 token error: ${errMsg}`);
+    err.httpStatus = resp.status;
+    throw err;
+  }
+  const expiresInSec = Number(data.expires_in || 3500);
+  firestoreTokenCache.set(cacheKey, {
+    accessToken: data.access_token,
+    expiresAtMs: nowMs + Math.max(60, expiresInSec) * 1000,
+  });
+  return { accessToken: data.access_token, projectId: sa.projectId };
+}
+
+function toFirestoreValue(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === "boolean") return { booleanValue: val };
+  if (typeof val === "number") return { integerValue: String(Math.trunc(val)) };
+  if (Array.isArray(val)) return { arrayValue: { values: val.map(toFirestoreValue) } };
+  if (val && typeof val === "object" && val.__firestoreTimestampIso) {
+    return { timestampValue: val.__firestoreTimestampIso };
+  }
+  return { stringValue: String(val) };
+}
+
+async function syncGameSettingsToFirestore(env, settingsRow) {
+  const databaseId = String(env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID).trim();
+  const path = "config/gameSettings";
+  const sa = parseFcmServiceAccount(env);
+  if (!sa) {
+    return {
+      ok: false,
+      configured: false,
+      httpStatus: 0,
+      code: "invalid-configuration",
+      error: "FIREBASE_SERVICE_ACCOUNT_JSON secret not configured on Cloudflare Worker.",
+      path,
+      databaseId,
+    };
+  }
+  const fetchImpl = typeof env.__FIRESTORE_FETCH__ === "function" ? env.__FIRESTORE_FETCH__ : fetch;
+  try {
+    const tokenInfo = await getFirestoreAccessToken(env);
+    const projectId = tokenInfo.projectId || sa.projectId;
+    const rank3 = (() => {
+      try {
+        const parsed = JSON.parse(settingsRow.rank_shares_3p_json || "[70,30,0]");
+        return Array.isArray(parsed) && parsed.length === 3 ? parsed.map((n) => Math.trunc(Number(n) || 0)) : [70, 30, 0];
+      } catch {
+        return [70, 30, 0];
+      }
+    })();
+    const rank4 = normalize4PShares(
+      (() => {
+        try {
+          return JSON.parse(settingsRow.rank_shares_4p_json || "[70,15,10,5]");
+        } catch {
+          return [70, 15, 10, 5];
+        }
+      })()
+    );
+    const active = Number(settingsRow.maintenance_mode) === 1;
+    const updatedIso = new Date(Number(settingsRow.updated_at || Date.now())).toISOString();
+    const fields = {
+      startingCoins: toFirestoreValue(clamp(settingsRow.starting_coins, 0, 100_000)),
+      dailyRewardCoins: toFirestoreValue(clamp(settingsRow.daily_reward_coins, 0, 100_000)),
+      winRewardCoins: toFirestoreValue(clamp(settingsRow.win_reward_coins, 0, 500_000)),
+      entryFeeDefault: toFirestoreValue(clamp(settingsRow.entry_fee_default, 0, MAX_ENTRY_FEE_LIMIT)),
+      commissionPercent: toFirestoreValue(clamp(settingsRow.commission_percent, 0, 50)),
+      rankShares3P: toFirestoreValue(rank3),
+      rankShares4P: toFirestoreValue(rank4),
+      maintenanceMode: toFirestoreValue(active),
+      maintenanceEstimatedMinutes: toFirestoreValue(clamp(settingsRow.maintenance_estimated_minutes ?? 150, 1, 43_200)),
+      maintenanceMessage: toFirestoreValue(String(settingsRow.maintenance_message || "").trim().slice(0, 240)),
+      maintenanceTitle: toFirestoreValue(String(settingsRow.maintenance_title || "").trim().slice(0, 80) || "SERVER MAINTENANCE"),
+      maintenanceDescription: toFirestoreValue(String(settingsRow.maintenance_description || "").trim().slice(0, 240)),
+      maintenanceStartedAtEpochMs: toFirestoreValue(active ? Math.max(0, Math.trunc(Number(settingsRow.maintenance_started_at_epoch_ms || 0))) : 0),
+      maintenanceEndEpochMs: toFirestoreValue(active ? Math.max(0, Math.trunc(Number(settingsRow.maintenance_end_epoch_ms || 0))) : 0),
+      updatedAt: toFirestoreValue({ __firestoreTimestampIso: updatedIso }),
+    };
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/${path}`;
+    const resp = await fetchImpl(docUrl, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${tokenInfo.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ fields }),
+    });
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const msg = body?.error?.message || `Firestore REST HTTP ${resp.status}`;
+      return {
+        ok: false,
+        configured: true,
+        httpStatus: resp.status,
+        code: classifyBackendError(new Error(msg), resp.status),
+        error: msg,
+        path,
+        projectId,
+        databaseId,
+      };
+    }
+    return {
+      ok: true,
+      configured: true,
+      httpStatus: resp.status,
+      code: "ok",
+      path,
+      projectId,
+      databaseId,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      httpStatus: Number(err?.httpStatus || 0),
+      code: classifyBackendError(err, Number(err?.httpStatus || 0)),
+      error: String(err?.message || err),
+      path,
+      databaseId,
+    };
+  }
+}
+
+async function handleAdminDiagnostics(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  const projectId = String(env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+  const databaseId = String(env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID).trim();
+  const sa = parseFcmServiceAccount(env);
+  const dbCheck = await (async () => {
+    try {
+      const settings = await getSettings(env.DB);
+      return {
+        ok: true,
+        code: "ok",
+        maintenanceMode: Number(settings.maintenance_mode) === 1,
+        updatedAt: Number(settings.updated_at || 0),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        code: classifyBackendError(err),
+        error: String(err?.message || err),
+      };
+    }
+  })();
+
+  let firestoreCheck;
+  if (!sa) {
+    firestoreCheck = {
+      ok: false,
+      configured: false,
+      code: "invalid-configuration",
+      error: "FIREBASE_SERVICE_ACCOUNT_JSON secret not configured on Worker.",
+      path: "config/gameSettings",
+      projectId,
+      databaseId,
+    };
+  } else {
+    const fetchImpl = typeof env.__FIRESTORE_FETCH__ === "function" ? env.__FIRESTORE_FETCH__ : fetch;
+    try {
+      const tokenInfo = await getFirestoreAccessToken(env);
+      const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(tokenInfo.projectId || projectId)}/databases/${encodeURIComponent(databaseId)}/documents/config/gameSettings`;
+      const resp = await fetchImpl(docUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${tokenInfo.accessToken}` },
+      });
+      const body = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        firestoreCheck = {
+          ok: true,
+          configured: true,
+          httpStatus: resp.status,
+          code: "ok",
+          path: "config/gameSettings",
+          projectId: tokenInfo.projectId || projectId,
+          databaseId,
+        };
+      } else {
+        const msg = body?.error?.message || `Firestore REST HTTP ${resp.status}`;
+        firestoreCheck = {
+          ok: false,
+          configured: true,
+          httpStatus: resp.status,
+          code: classifyBackendError(new Error(msg), resp.status),
+          error: msg,
+          path: "config/gameSettings",
+          projectId: tokenInfo.projectId || projectId,
+          databaseId,
+        };
+      }
+    } catch (err) {
+      firestoreCheck = {
+        ok: false,
+        configured: true,
+        httpStatus: Number(err?.httpStatus || 0),
+        code: classifyBackendError(err, Number(err?.httpStatus || 0)),
+        error: String(err?.message || err),
+        path: "config/gameSettings",
+        projectId,
+        databaseId,
+      };
+    }
+  }
+
+  return jsonResponse(
+    {
+      ok: dbCheck.ok,
+      service: "ludo-crown-backend",
+      adminUid: adminAuth.uid,
+      firebaseProjectId: projectId,
+      firestoreDatabaseId: databaseId,
+      serviceAccountConfigured: Boolean(sa),
+      d1: dbCheck,
+      firestore: firestoreCheck,
+      serverTimeMs: Date.now(),
+    },
+    200,
+    request,
+    env
+  );
+}
+
 function clearFcmTokenCache() {
   fcmTokenCache.clear();
+  firestoreTokenCache.clear();
 }
 
 function delayMs(ms) {
@@ -5452,7 +5752,7 @@ async function handleAdminSettings(request, env) {
     .run();
 
   let interruptedRoomsCount = 0;
-  if (nextMaintMode === 1 && Number(current.maintenance_mode) !== 1) {
+  if (nextMaintMode === 1) {
     try {
       const activeRoomsRes = await env.DB.prepare(
         "SELECT * FROM rooms WHERE status IN ('WAITING', 'PLAYING') LIMIT 100"
@@ -5471,15 +5771,18 @@ async function handleAdminSettings(request, env) {
     }
   }
 
+  const updatedSettings = await getSettings(env.DB);
+  const firestoreSync = await syncGameSettingsToFirestore(env, updatedSettings);
+
   await writeAdminAuditLog(
     env.DB,
     adminAuth,
     "UPDATE_GAME_SETTINGS",
     "gameSettings",
     "Config",
-    `Updated global economy (defaultFee=${nextDefaultFee}, maint=${nextMaintMode}, mins=${nextMaintMins}, end=${nextEndEpochMs})`
+    `Updated global economy (defaultFee=${nextDefaultFee}, maint=${nextMaintMode}, mins=${nextMaintMins}, end=${nextEndEpochMs}, fsSync=${firestoreSync.code})`
   );
-  return handleGetGameSettings(request, env, { interruptedRoomsCount });
+  return handleGetGameSettings(request, env, { interruptedRoomsCount, firestoreSync });
 }
 
 async function handleAdminDashboardQueries(request, env, section, paramId = "") {
@@ -6603,6 +6906,7 @@ async function routeRequest(request, env) {
     return handleAdminEntryFeeTiers(request, runtimeEnv);
   }
   if ((method === "GET" || method === "PUT") && path === "/api/admin/settings") return handleAdminSettings(request, runtimeEnv);
+  if (method === "GET" && path === "/api/admin/diagnostics") return handleAdminDiagnostics(request, runtimeEnv);
   if (method === "GET" && path === "/api/admin/logs") return handleAdminDashboardQueries(request, runtimeEnv, "logs");
   if (method === "GET" && path === "/api/admin/matches") return handleAdminDashboardQueries(request, runtimeEnv, "matches");
   if (method === "GET" && path === "/api/admin/rooms") return handleAdminDashboardQueries(request, runtimeEnv, "rooms");
