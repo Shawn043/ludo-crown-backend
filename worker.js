@@ -843,7 +843,7 @@ function getCorsHeaders(request, env) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-App-Version-Code",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -1783,6 +1783,7 @@ async function handleClaimDailyReward(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
   await assertMaintenanceNotActive(env.DB, auth);
+  await assertMinimumAppVersion(request, env, auth);
   const today = utcEpochDay();
   if (Number(auth.user.last_daily_claim_epoch_day) >= today) {
     throw new HttpError(409, "Daily reward already claimed today", "ALREADY_CLAIMED");
@@ -3413,6 +3414,7 @@ async function handleCreateRoom(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
   await assertMaintenanceNotActive(env.DB, auth);
+  await assertMinimumAppVersion(request, env, auth);
   const body = await readJsonBody(request);
   const settings = await getSettings(env.DB);
 
@@ -3540,6 +3542,7 @@ async function handleJoinRoom(request, env) {
   const auth = await requireAuth(request, env);
   assertNotRestricted(auth.user);
   await assertMaintenanceNotActive(env.DB, auth);
+  await assertMinimumAppVersion(request, env, auth);
   const body = await readJsonBody(request);
   const roomIdParam = String(body.roomId || "").trim();
   const roomCodeParam = String(body.roomCode || "").trim().toUpperCase();
@@ -5845,7 +5848,35 @@ async function handleAdminSettings(request, env) {
     nextDefaultFee = Number(validatedTier.entry_fee);
   }
   const nextMaintMode = body.maintenanceMode ? 1 : 0;
+  const wasMaintOn = Number(current.maintenance_mode) === 1;
   const now = Date.now();
+  let emergencyOverrideUsed = false;
+  let emergencyOverrideReason = "";
+
+  if (wasMaintOn && nextMaintMode === 0) {
+    const checklist = await computeReleaseReadyChecklist(env.DB, env);
+    const hasPendingStagedRelease = checklist.hasPendingStagedRelease === true;
+    const shouldEnforceChecklist = Boolean(body.verifyReleaseReady) || hasPendingStagedRelease;
+    if (shouldEnforceChecklist && !checklist.allReady) {
+      const overrideFlag = Boolean(body.emergencyOverride);
+      const overrideReason = String(body.emergencyReason || "").trim();
+      if (!overrideFlag || overrideReason.length < 8) {
+        return jsonResponse(
+          {
+            error: "Release Ready verification failed. Complete pending release checks or provide an Emergency Override reason (min 8 chars).",
+            code: "RELEASE_NOT_READY",
+            checklist,
+          },
+          409,
+          request,
+          env
+        );
+      }
+      emergencyOverrideUsed = true;
+      emergencyOverrideReason = overrideReason.slice(0, 240);
+    }
+  }
+
   const nextMaintMessage =
     body.maintenanceMessage !== undefined && body.maintenanceMessage !== null
       ? String(body.maintenanceMessage).trim().slice(0, 240)
@@ -5937,15 +5968,34 @@ async function handleAdminSettings(request, env) {
   const updatedSettings = await getSettings(env.DB);
   const firestoreSync = await syncGameSettingsToFirestore(env, updatedSettings);
 
+  if (emergencyOverrideUsed) {
+    await writeAdminAuditLog(
+      env.DB,
+      adminAuth,
+      "EMERGENCY_MAINTENANCE_OFF_OVERRIDE",
+      "gameSettings",
+      "ReleaseReadyOverride",
+      `Maintenance turned OFF with Emergency Override. Reason=${emergencyOverrideReason}`
+    );
+  }
+
+  // Note: Turning maintenance OFF strictly preserves app_update_config.force_update and min_required_version_code.
+  const appUpdateConfig = await getAppUpdateConfig(env.DB);
+
   await writeAdminAuditLog(
     env.DB,
     adminAuth,
     "UPDATE_GAME_SETTINGS",
     "gameSettings",
     "Config",
-    `Updated global economy (defaultFee=${nextDefaultFee}, maint=${nextMaintMode}, mins=${nextMaintMins}, end=${nextEndEpochMs}, fsSync=${firestoreSync.code})`
+    `Updated global economy (defaultFee=${nextDefaultFee}, maint=${nextMaintMode}, mins=${nextMaintMins}, end=${nextEndEpochMs}, forceUpdatePreserved=${Number(appUpdateConfig.force_update) === 1}, fsSync=${firestoreSync.code})`
   );
-  return handleGetGameSettings(request, env, { interruptedRoomsCount, firestoreSync });
+  return handleGetGameSettings(request, env, {
+    interruptedRoomsCount,
+    firestoreSync,
+    emergencyOverrideUsed,
+    forceUpdatePreserved: Number(appUpdateConfig.force_update) === 1,
+  });
 }
 
 async function handleAdminDashboardQueries(request, env, section, paramId = "") {
@@ -6907,6 +6957,1384 @@ async function handleHealth(request, env) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 9. APP UPDATE, CLOUDFLARE R2 APK HOSTING & RELEASE READY SYSTEM
+// ---------------------------------------------------------------------------
+const DEFAULT_APP_PACKAGE_NAME = "com.aistudio.ludocrown.qrmvtx";
+const APP_UPDATE_RATE_MAP = new Map();
+const appUpdateSchemaReadyByDb = new WeakSet();
+
+function resolveApkBucket(env) {
+  if (env && env.APK_BUCKET && typeof env.APK_BUCKET.get === "function" && typeof env.APK_BUCKET.put === "function") {
+    return env.APK_BUCKET;
+  }
+  if (env && typeof env === "object") {
+    for (const val of Object.values(env)) {
+      if (val && typeof val === "object" && typeof val.get === "function" && typeof val.put === "function" && typeof val.head === "function") {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function enforceAppUpdateRateLimit(key, maxRequests = 60, windowMs = 60_000) {
+  const now = Date.now();
+  const entry = APP_UPDATE_RATE_MAP.get(key);
+  if (entry && now - entry.windowStart < windowMs) {
+    if (entry.count >= maxRequests) {
+      throw new HttpError(429, "Too many update requests. Please wait a moment.", "RATE_LIMITED");
+    }
+    entry.count += 1;
+  } else {
+    APP_UPDATE_RATE_MAP.set(key, { windowStart: now, count: 1 });
+  }
+}
+
+async function sha256HexBytes(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function normalizeCertSha256(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/:/g, "")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+}
+
+function inspectZipApkBytes(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const errors = [];
+  if (u8.length < 128) {
+    errors.push("Uploaded file is too small to be a valid Android APK.");
+    return { valid: false, errors, hasManifest: false, hasDex: false, hasSignature: false, entryCount: 0 };
+  }
+  // Must start with ZIP local file header PK\x03\x04
+  if (!(u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04)) {
+    errors.push("Invalid APK signature: file is not a valid ZIP/APK archive.");
+    return { valid: false, errors, hasManifest: false, hasDex: false, hasSignature: false, entryCount: 0 };
+  }
+
+  // Locate ZIP End of Central Directory (PK\x05\x06) searching backwards from end (up to 65KB + 22)
+  let eocdOffset = -1;
+  const minScan = Math.max(0, u8.length - 65_557);
+  for (let i = u8.length - 22; i >= minScan; i -= 1) {
+    if (u8[i] === 0x50 && u8[i + 1] === 0x4b && u8[i + 2] === 0x05 && u8[i + 3] === 0x06) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    errors.push("Corrupt APK archive: ZIP End of Central Directory missing.");
+    return { valid: false, errors, hasManifest: false, hasDex: false, hasSignature: false, entryCount: 0 };
+  }
+
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const entryCount = dv.getUint16(eocdOffset + 10, true);
+  const cdSize = dv.getUint32(eocdOffset + 12, true);
+  const cdOffset = dv.getUint32(eocdOffset + 16, true);
+
+  let hasManifest = false;
+  let hasDex = false;
+  let hasV1Signature = false;
+  let hasResources = false;
+  const scannedNames = [];
+
+  if (cdOffset + cdSize <= u8.length && cdOffset < eocdOffset) {
+    let pos = cdOffset;
+    let count = 0;
+    while (pos + 46 <= cdOffset + cdSize && count < 20000) {
+      if (!(u8[pos] === 0x50 && u8[pos + 1] === 0x4b && u8[pos + 2] === 0x01 && u8[pos + 3] === 0x02)) {
+        break;
+      }
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commentLen = dv.getUint16(pos + 32, true);
+      const nameStart = pos + 46;
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd > u8.length) break;
+      const name = textDecoder.decode(u8.subarray(nameStart, nameEnd));
+      if (scannedNames.length < 40) scannedNames.push(name);
+      if (name === "AndroidManifest.xml") hasManifest = true;
+      if (/^classes\d*\.dex$/.test(name)) hasDex = true;
+      if (name === "resources.arsc") hasResources = true;
+      if (/^META-INF\/.*\.(RSA|DSA|EC|SF)$/i.test(name)) hasV1Signature = true;
+      pos = nameEnd + extraLen + commentLen;
+      count += 1;
+    }
+  }
+
+  // Check APK Signature Scheme v2/v3 magic "APK Sig Block 42" before central directory
+  let hasApkSigBlockV2 = false;
+  const sigMagic = [0x41, 0x50, 0x4b, 0x20, 0x53, 0x69, 0x67, 0x20, 0x42, 0x6c, 0x6f, 0x63, 0x6b, 0x20, 0x34, 0x32];
+  if (cdOffset >= 16) {
+    let match = true;
+    const magicStart = cdOffset - 16;
+    for (let j = 0; j < 16; j += 1) {
+      if (u8[magicStart + j] !== sigMagic[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) hasApkSigBlockV2 = true;
+  }
+
+  const hasSignature = hasV1Signature || hasApkSigBlockV2;
+  if (!hasManifest) errors.push("APK is missing AndroidManifest.xml.");
+  if (!hasDex) errors.push("APK is missing classes.dex bytecode.");
+  if (!hasSignature) errors.push("Unsigned APK rejected: missing v1 (META-INF) or v2/v3 APK Signature Block.");
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    hasManifest,
+    hasDex,
+    hasResources,
+    hasV1Signature,
+    hasApkSigBlockV2,
+    hasSignature,
+    entryCount,
+  };
+}
+
+async function ensureAppUpdateSchema(db) {
+  if (!db || appUpdateSchemaReadyByDb.has(db)) return;
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS app_update_config (
+        config_id TEXT PRIMARY KEY,
+        distribution_provider TEXT NOT NULL DEFAULT 'CLOUDFLARE_R2' CHECK (distribution_provider IN ('CLOUDFLARE_R2', 'GOOGLE_PLAY')),
+        package_name TEXT NOT NULL DEFAULT 'com.aistudio.ludocrown.qrmvtx',
+        allowed_signing_cert_sha256 TEXT NOT NULL DEFAULT '',
+        active_release_id TEXT NOT NULL DEFAULT '',
+        latest_version_name TEXT NOT NULL DEFAULT '',
+        latest_version_code INTEGER NOT NULL DEFAULT 0 CHECK (latest_version_code >= 0),
+        min_required_version_code INTEGER NOT NULL DEFAULT 0 CHECK (min_required_version_code >= 0),
+        force_update INTEGER NOT NULL DEFAULT 0 CHECK (force_update IN (0, 1)),
+        optional_update INTEGER NOT NULL DEFAULT 1 CHECK (optional_update IN (0, 1)),
+        release_notes TEXT NOT NULL DEFAULT '',
+        apk_url TEXT NOT NULL DEFAULT '',
+        r2_object_key TEXT NOT NULL DEFAULT '',
+        apk_sha256 TEXT NOT NULL DEFAULT '',
+        apk_file_size INTEGER NOT NULL DEFAULT 0 CHECK (apk_file_size >= 0),
+        play_store_url TEXT NOT NULL DEFAULT '',
+        updated_by_uid TEXT NOT NULL DEFAULT '',
+        updated_by_email TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS app_releases (
+        release_id TEXT PRIMARY KEY,
+        package_name TEXT NOT NULL,
+        version_name TEXT NOT NULL,
+        version_code INTEGER NOT NULL CHECK (version_code >= 1),
+        min_required_version_code INTEGER NOT NULL DEFAULT 1 CHECK (min_required_version_code >= 1),
+        r2_object_key TEXT NOT NULL UNIQUE,
+        apk_url TEXT NOT NULL DEFAULT '',
+        apk_sha256 TEXT NOT NULL,
+        apk_file_size INTEGER NOT NULL CHECK (apk_file_size > 0),
+        signing_cert_sha256 TEXT NOT NULL DEFAULT '',
+        release_notes TEXT NOT NULL DEFAULT '',
+        validation_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (validation_status IN ('PENDING', 'PASSED', 'FAILED')),
+        validation_errors_json TEXT NOT NULL DEFAULT '[]',
+        validation_details_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'UPLOADED' CHECK (status IN ('UPLOADED', 'VALIDATED', 'PUBLISHED', 'UNPUBLISHED', 'ROLLED_BACK')),
+        force_update INTEGER NOT NULL DEFAULT 0 CHECK (force_update IN (0, 1)),
+        optional_update INTEGER NOT NULL DEFAULT 1 CHECK (optional_update IN (0, 1)),
+        install_tested INTEGER NOT NULL DEFAULT 0 CHECK (install_tested IN (0, 1)),
+        download_count INTEGER NOT NULL DEFAULT 0 CHECK (download_count >= 0),
+        install_started_count INTEGER NOT NULL DEFAULT 0 CHECK (install_started_count >= 0),
+        install_completed_count INTEGER NOT NULL DEFAULT 0 CHECK (install_completed_count >= 0),
+        install_failed_count INTEGER NOT NULL DEFAULT 0 CHECK (install_failed_count >= 0),
+        uploaded_by_uid TEXT NOT NULL DEFAULT '',
+        uploaded_by_email TEXT NOT NULL DEFAULT '',
+        published_by_uid TEXT NOT NULL DEFAULT '',
+        published_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS app_update_events (
+        id TEXT PRIMARY KEY,
+        release_id TEXT NOT NULL DEFAULT '',
+        user_id TEXT NOT NULL DEFAULT '',
+        from_version_code INTEGER NOT NULL DEFAULT 0,
+        to_version_code INTEGER NOT NULL DEFAULT 0,
+        event_type TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      )`
+    ),
+    db.prepare(
+      `INSERT OR IGNORE INTO app_update_config (
+        config_id, distribution_provider, package_name, latest_version_name,
+        latest_version_code, min_required_version_code, force_update, optional_update, updated_at
+      ) VALUES ('appUpdate', 'CLOUDFLARE_R2', 'com.aistudio.ludocrown.qrmvtx', '4.7', 38, 1, 0, 1, 0)`
+    ),
+  ]);
+  appUpdateSchemaReadyByDb.add(db);
+}
+
+async function getAppUpdateConfig(db) {
+  await ensureAppUpdateSchema(db);
+  const row = await db.prepare("SELECT * FROM app_update_config WHERE config_id = 'appUpdate'").first();
+  if (row) return row;
+  return {
+    config_id: "appUpdate",
+    distribution_provider: "CLOUDFLARE_R2",
+    package_name: DEFAULT_APP_PACKAGE_NAME,
+    allowed_signing_cert_sha256: "",
+    active_release_id: "",
+    latest_version_name: "4.7",
+    latest_version_code: 38,
+    min_required_version_code: 1,
+    force_update: 0,
+    optional_update: 1,
+    release_notes: "",
+    apk_url: "",
+    r2_object_key: "",
+    apk_sha256: "",
+    apk_file_size: 0,
+    play_store_url: "",
+    updated_by_uid: "",
+    updated_by_email: "",
+    updated_at: 0,
+  };
+}
+
+function resolveHttpsApkUrl(requestUrl, env, releaseOrConfig) {
+  const customDomain = String(env?.APK_PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+  const r2Key = String(releaseOrConfig?.r2_object_key || "").trim().replace(/^\/+/, "");
+  if (customDomain.startsWith("https://") && r2Key) {
+    return `${customDomain}/${r2Key}`;
+  }
+  const explicitUrl = String(releaseOrConfig?.apk_url || "").trim();
+  if (explicitUrl.startsWith("https://")) {
+    return explicitUrl;
+  }
+  const releaseId = String(releaseOrConfig?.release_id || releaseOrConfig?.active_release_id || "").trim();
+  if (!releaseId) return "";
+  try {
+    const parsed = new URL(requestUrl);
+    const origin = parsed.protocol === "https:" || parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1"
+      ? parsed.origin
+      : `https://${parsed.host}`;
+    return `${origin}/api/app/download/${encodeURIComponent(releaseId)}`;
+  } catch {
+    return `/api/app/download/${encodeURIComponent(releaseId)}`;
+  }
+}
+
+function serializeAppRelease(row, requestUrl = "", env = {}) {
+  if (!row) return null;
+  let validationErrors = [];
+  let validationDetails = {};
+  try {
+    validationErrors = JSON.parse(row.validation_errors_json || "[]");
+  } catch {
+    validationErrors = [];
+  }
+  try {
+    validationDetails = JSON.parse(row.validation_details_json || "{}");
+  } catch {
+    validationDetails = {};
+  }
+  return {
+    releaseId: row.release_id,
+    packageName: row.package_name,
+    versionName: row.version_name,
+    versionCode: Number(row.version_code || 0),
+    minRequiredVersionCode: Number(row.min_required_version_code || 1),
+    r2ObjectKey: row.r2_object_key || "",
+    apkUrl: resolveHttpsApkUrl(requestUrl, env, row),
+    apkSha256: row.apk_sha256 || "",
+    apkFileSize: Number(row.apk_file_size || 0),
+    signingCertSha256: row.signing_cert_sha256 || "",
+    releaseNotes: row.release_notes || "",
+    validationStatus: row.validation_status || "PENDING",
+    validationErrors,
+    validationDetails,
+    status: row.status || "UPLOADED",
+    forceUpdate: Number(row.force_update || 0) === 1,
+    optionalUpdate: Number(row.optional_update ?? 1) === 1,
+    installTested: Number(row.install_tested || 0) === 1,
+    downloadCount: Number(row.download_count || 0),
+    installStartedCount: Number(row.install_started_count || 0),
+    installCompletedCount: Number(row.install_completed_count || 0),
+    installFailedCount: Number(row.install_failed_count || 0),
+    uploadedByUid: row.uploaded_by_uid || "",
+    uploadedByEmail: row.uploaded_by_email || "",
+    publishedByUid: row.published_by_uid || "",
+    publishedAt: Number(row.published_at || 0),
+    createdAt: Number(row.created_at || 0),
+    updatedAt: Number(row.updated_at || 0),
+  };
+}
+
+function serializeAppUpdateConfig(cfg, requestUrl = "", env = {}) {
+  const pkg = String(cfg?.package_name || env?.APP_PACKAGE_NAME || DEFAULT_APP_PACKAGE_NAME).trim();
+  const provider = String(cfg?.distribution_provider || env?.DISTRIBUTION_PROVIDER || "CLOUDFLARE_R2").toUpperCase();
+  return {
+    distributionProvider: provider === "GOOGLE_PLAY" ? "GOOGLE_PLAY" : "CLOUDFLARE_R2",
+    packageName: pkg,
+    allowedSigningCertSha256: normalizeCertSha256(cfg?.allowed_signing_cert_sha256 || env?.APP_SIGNING_CERT_SHA256 || ""),
+    activeReleaseId: String(cfg?.active_release_id || ""),
+    latestVersionName: String(cfg?.latest_version_name || ""),
+    latestVersionCode: Number(cfg?.latest_version_code || 0),
+    minRequiredVersionCode: Number(cfg?.min_required_version_code || 1),
+    forceUpdate: Number(cfg?.force_update || 0) === 1,
+    optionalUpdate: Number(cfg?.optional_update ?? 1) === 1,
+    releaseNotes: String(cfg?.release_notes || ""),
+    apkUrl: resolveHttpsApkUrl(requestUrl, env, cfg),
+    r2ObjectKey: String(cfg?.r2_object_key || ""),
+    apkSha256: String(cfg?.apk_sha256 || ""),
+    apkFileSize: Number(cfg?.apk_file_size || 0),
+    playStoreUrl: String(cfg?.play_store_url || ""),
+    updatedByUid: String(cfg?.updated_by_uid || ""),
+    updatedByEmail: String(cfg?.updated_by_email || ""),
+    updatedAt: Number(cfg?.updated_at || 0),
+  };
+}
+
+function evaluateVersionUpdateRequirement(config, installedVersionCode) {
+  const currentVc = Math.max(0, Math.trunc(Number(installedVersionCode || 0)));
+  const latestVc = Math.max(0, Math.trunc(Number(config?.latest_version_code || 0)));
+  const minRequiredVc = Math.max(0, Math.trunc(Number(config?.min_required_version_code || 0)));
+  const forceFlag = Number(config?.force_update || 0) === 1;
+  const optionalFlag = Number(config?.optional_update ?? 1) === 1;
+  const hasDownloadableOrPlayTarget =
+    Boolean(config?.active_release_id) ||
+    Boolean(config?.apk_url) ||
+    Boolean(config?.play_store_url && String(config?.distribution_provider).toUpperCase() === "GOOGLE_PLAY");
+
+  const belowMinimum = minRequiredVc > 0 && currentVc > 0 && currentVc < minRequiredVc;
+  const newerExists = latestVc > 0 && currentVc > 0 && currentVc < latestVc && hasDownloadableOrPlayTarget;
+
+  if (belowMinimum || (forceFlag && newerExists)) {
+    return {
+      updateAvailable: true,
+      updateType: "MANDATORY",
+      forceUpdate: true,
+      optionalUpdate: false,
+      belowMinimum,
+    };
+  }
+  if (newerExists && optionalFlag) {
+    return {
+      updateAvailable: true,
+      updateType: "OPTIONAL",
+      forceUpdate: false,
+      optionalUpdate: true,
+      belowMinimum: false,
+    };
+  }
+  return {
+    updateAvailable: false,
+    updateType: "NONE",
+    forceUpdate: false,
+    optionalUpdate: false,
+    belowMinimum: false,
+  };
+}
+
+async function assertMinimumAppVersion(request, env, auth = null) {
+  if (auth?.isAdmin) return null;
+  const rawHeader = request.headers.get("X-App-Version-Code");
+  if (!rawHeader) return null;
+  const clientVc = Math.trunc(Number(rawHeader));
+  if (!Number.isFinite(clientVc) || clientVc <= 0) return null;
+  const cfg = await getAppUpdateConfig(env.DB);
+  const evalRes = evaluateVersionUpdateRequirement(cfg, clientVc);
+  if (evalRes.updateType === "MANDATORY") {
+    throw new HttpError(
+      426,
+      `Your LUDO HERO version (${clientVc}) is outdated. Please update to v${cfg.latest_version_name || cfg.latest_version_code} to continue.`,
+      "APP_UPDATE_REQUIRED",
+      {
+        appUpdate: {
+          ...serializeAppUpdateConfig(cfg, request.url, env),
+          ...evalRes,
+          installedVersionCode: clientVc,
+        },
+      }
+    );
+  }
+  return cfg;
+}
+
+async function computeReleaseReadyChecklist(db, env) {
+  const cfg = await getAppUpdateConfig(db);
+  const activeRelease = cfg.active_release_id
+    ? await db.prepare("SELECT * FROM app_releases WHERE release_id = ?").bind(cfg.active_release_id).first()
+    : null;
+  const allReleasesRes = await db
+    .prepare("SELECT * FROM app_releases ORDER BY version_code DESC, created_at DESC LIMIT 25")
+    .all();
+  const releases = allReleasesRes.results || [];
+  const hasPendingStagedRelease = releases.some(
+    (r) =>
+      (r.status === "UPLOADED" || r.status === "VALIDATED") &&
+      Number(r.version_code || 0) > Number(cfg.latest_version_code || 0)
+  );
+  const priorReleases = releases.filter((r) => r.release_id !== cfg.active_release_id);
+  const maxPriorVc = priorReleases.reduce((mx, r) => Math.max(mx, Number(r.version_code || 0)), 0);
+
+  const bucket = resolveApkBucket(env);
+  let r2Exists = false;
+  let r2HeadSize = 0;
+  if (bucket && activeRelease?.r2_object_key) {
+    try {
+      const headObj = await bucket.head(activeRelease.r2_object_key);
+      if (headObj) {
+        r2Exists = true;
+        r2HeadSize = Number(headObj.size || activeRelease.apk_file_size || 0);
+      }
+    } catch {
+      r2Exists = false;
+    }
+  }
+
+  const publishedReleaseExists = Boolean(activeRelease && activeRelease.status === "PUBLISHED");
+  const sha256Verified = Boolean(
+    activeRelease &&
+      /^[a-f0-9]{64}$/i.test(String(activeRelease.apk_sha256 || "")) &&
+      Number(activeRelease.apk_file_size || 0) > 0 &&
+      activeRelease.validation_status === "PASSED"
+  );
+  const expectedCert = normalizeCertSha256(cfg.allowed_signing_cert_sha256 || env?.APP_SIGNING_CERT_SHA256 || "");
+  const releaseCert = normalizeCertSha256(activeRelease?.signing_cert_sha256 || "");
+  const signingCertVerified = Boolean(
+    publishedReleaseExists &&
+      releaseCert.length === 64 &&
+      (!expectedCert || expectedCert === releaseCert)
+  );
+  const versionCodeGreater = Boolean(
+    publishedReleaseExists &&
+      Number(activeRelease.version_code || 0) >= 1 &&
+      (maxPriorVc === 0 || Number(activeRelease.version_code) > maxPriorVc)
+  );
+  const releaseNotesPresent = Boolean(
+    String(cfg.release_notes || activeRelease?.release_notes || "").trim().length >= 5
+  );
+  const versionCheckHealthy = Boolean(
+    publishedReleaseExists &&
+      Number(cfg.latest_version_code || 0) === Number(activeRelease?.version_code || 0) &&
+      String(cfg.apk_sha256 || "") === String(activeRelease?.apk_sha256 || "")
+  );
+  const adminTestInstallVerified = Boolean(activeRelease && Number(activeRelease.install_tested || 0) === 1);
+  const forceAndMinValid =
+    Number(cfg.min_required_version_code || 1) >= 1 &&
+    Number(cfg.min_required_version_code || 1) <= Math.max(1, Number(cfg.latest_version_code || 1));
+
+  const items = [
+    {
+      key: "publishedReleaseExists",
+      label: "New APK uploaded & published",
+      passed: publishedReleaseExists,
+      detail: publishedReleaseExists ? `v${activeRelease.version_name} (${activeRelease.version_code}) is PUBLISHED` : "No published APK active",
+    },
+    {
+      key: "r2ObjectVerified",
+      label: "APK stored & accessible in Cloudflare R2",
+      passed: Boolean(publishedReleaseExists && r2Exists && (!r2HeadSize || r2HeadSize === Number(activeRelease.apk_file_size))),
+      detail: r2Exists ? `R2 verified (${activeRelease?.r2_object_key})` : (bucket ? "R2 object missing" : "R2 APK_BUCKET not bound"),
+    },
+    {
+      key: "sha256Verified",
+      label: "APK SHA-256 & binary validation passed",
+      passed: sha256Verified,
+      detail: sha256Verified ? `SHA-256 ${String(activeRelease.apk_sha256).slice(0, 12)}...` : "Validation or SHA-256 incomplete",
+    },
+    {
+      key: "signingCertVerified",
+      label: "Signing certificate matches production key",
+      passed: signingCertVerified,
+      detail: signingCertVerified ? `Cert ${releaseCert.slice(0, 12)}... verified` : "Signing certificate mismatch or missing",
+    },
+    {
+      key: "versionCodeGreater",
+      label: "Version Code strictly greater than prior release",
+      passed: versionCodeGreater,
+      detail: activeRelease ? `Active VC=${activeRelease.version_code}, Prior Max=${maxPriorVc}` : "No active version code",
+    },
+    {
+      key: "releaseNotesPresent",
+      label: "Release Notes filled in",
+      passed: releaseNotesPresent,
+      detail: releaseNotesPresent ? "Release notes ready" : "Add at least 5 characters of release notes",
+    },
+    {
+      key: "versionCheckHealthy",
+      label: "Version Check config synchronized",
+      passed: versionCheckHealthy,
+      detail: versionCheckHealthy ? "Active config synced with release" : "Active config mismatch",
+    },
+    {
+      key: "adminTestInstallVerified",
+      label: "Admin test download & install verified",
+      passed: adminTestInstallVerified,
+      detail: adminTestInstallVerified ? "Marked install-tested by Admin" : "Run test download/install and tap 'Mark Install Tested'",
+    },
+    {
+      key: "forceAndMinValid",
+      label: "Force / Optional & Min Version rules valid",
+      passed: forceAndMinValid,
+      detail: `minVC=${cfg.min_required_version_code}, force=${Number(cfg.force_update) === 1 ? "ON" : "OFF"}, optional=${Number(cfg.optional_update) === 1 ? "ON" : "OFF"}`,
+    },
+  ];
+
+  const allReady = items.every((item) => item.passed);
+  return {
+    allReady,
+    readyCount: items.filter((i) => i.passed).length,
+    totalCount: items.length,
+    hasPendingStagedRelease,
+    items,
+  };
+}
+
+async function handlePublicVersionCheck(request, env) {
+  const ip = request.headers.get("CF-Connecting-IP") || "client";
+  enforceAppUpdateRateLimit(`vc_${ip}`, 120, 60_000);
+  const url = new URL(request.url);
+  const qVersionCode = url.searchParams.get("versionCode") || request.headers.get("X-App-Version-Code") || "0";
+  const clientVersionCode = Math.max(0, Math.trunc(Number(qVersionCode) || 0));
+  const pkgParam = String(url.searchParams.get("packageName") || "").trim();
+
+  const cfg = await getAppUpdateConfig(env.DB);
+  const settings = await getSettings(env.DB);
+  const evalRes = evaluateVersionUpdateRequirement(cfg, clientVersionCode);
+  const serializedCfg = serializeAppUpdateConfig(cfg, request.url, env);
+  if (pkgParam && serializedCfg.packageName && pkgParam !== serializedCfg.packageName) {
+    throw new HttpError(400, "Package name mismatch", "PACKAGE_MISMATCH");
+  }
+
+  let downloadToken = "";
+  if (cfg.active_release_id && evalRes.updateAvailable && env.JWT_SECRET && String(env.JWT_SECRET).length >= 16) {
+    try {
+      downloadToken = await signJwt(
+        { purpose: "apk_download", releaseId: cfg.active_release_id, vc: clientVersionCode },
+        env.JWT_SECRET,
+        900
+      );
+    } catch {
+      downloadToken = "";
+    }
+  }
+
+  const now = Date.now();
+  return jsonResponse(
+    {
+      ...serializedCfg,
+      ...evalRes,
+      installedVersionCode: clientVersionCode,
+      downloadToken,
+      authorizedDownloadUrl: downloadToken && serializedCfg.apkUrl
+        ? (serializedCfg.apkUrl.includes("?") ? `${serializedCfg.apkUrl}&token=${encodeURIComponent(downloadToken)}` : `${serializedCfg.apkUrl}?token=${encodeURIComponent(downloadToken)}`)
+        : serializedCfg.apkUrl,
+      maintenance: serializeMaintenanceState(settings, now),
+      serverTimeMs: now,
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handlePublicUpdateConfig(request, env) {
+  const cfg = await getAppUpdateConfig(env.DB);
+  const settings = await getSettings(env.DB);
+  const now = Date.now();
+  return jsonResponse(
+    {
+      config: serializeAppUpdateConfig(cfg, request.url, env),
+      maintenance: serializeMaintenanceState(settings, now),
+      serverTimeMs: now,
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleRequestDownloadToken(request, env) {
+  const auth = await requireAuth(request, env);
+  enforceAppUpdateRateLimit(`dltok_${auth.uid}`, 30, 60_000);
+  const body = await readJsonBody(request);
+  const cfg = await getAppUpdateConfig(env.DB);
+  const releaseId = String(body.releaseId || cfg.active_release_id || "").trim();
+  if (!releaseId) {
+    throw new HttpError(404, "No downloadable release is currently active.", "NO_ACTIVE_RELEASE");
+  }
+  const release = await env.DB.prepare("SELECT * FROM app_releases WHERE release_id = ?").bind(releaseId).first();
+  if (!release || release.status !== "PUBLISHED") {
+    throw new HttpError(404, "Release is not published for download.", "RELEASE_NOT_PUBLISHED");
+  }
+  const token = await signJwt(
+    { purpose: "apk_download", releaseId: release.release_id, uid: auth.uid },
+    env.JWT_SECRET,
+    900
+  );
+  const baseUrl = resolveHttpsApkUrl(request.url, env, release);
+  const separator = baseUrl.includes("?") ? "&" : "?";
+  return jsonResponse(
+    {
+      releaseId: release.release_id,
+      downloadToken: token,
+      downloadUrl: `${baseUrl}${separator}token=${encodeURIComponent(token)}`,
+      apkSha256: release.apk_sha256,
+      apkFileSize: Number(release.apk_file_size || 0),
+      signingCertSha256: release.signing_cert_sha256 || cfg.allowed_signing_cert_sha256 || "",
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleDownloadReleaseApk(request, env, releaseId) {
+  const ip = request.headers.get("CF-Connecting-IP") || "client";
+  enforceAppUpdateRateLimit(`dl_${ip}_${releaseId}`, 40, 60_000);
+  await ensureAppUpdateSchema(env.DB);
+
+  const url = new URL(request.url);
+  const queryToken = String(url.searchParams.get("token") || "").trim();
+  const authHeader = String(request.headers.get("Authorization") || "");
+  let callerUid = "";
+  let isAdminDownload = false;
+
+  if (queryToken && env.JWT_SECRET && String(env.JWT_SECRET).length >= 16) {
+    const claims = await verifyJwt(queryToken, env.JWT_SECRET);
+    if (claims.purpose !== "apk_download" || (claims.releaseId && claims.releaseId !== releaseId)) {
+      throw new HttpError(403, "Invalid download authorization token.", "INVALID_DOWNLOAD_TOKEN");
+    }
+    callerUid = String(claims.uid || "");
+  } else if (authHeader.startsWith("Bearer ")) {
+    const auth = await requireAuth(request, env);
+    callerUid = auth.uid;
+    isAdminDownload = auth.isAdmin;
+  }
+
+  const release = await env.DB.prepare("SELECT * FROM app_releases WHERE release_id = ?").bind(releaseId).first();
+  if (!release) {
+    throw new HttpError(404, "Requested APK release was not found.", "RELEASE_NOT_FOUND");
+  }
+  if (release.status !== "PUBLISHED" && !isAdminDownload) {
+    throw new HttpError(403, "This APK release is not currently published.", "RELEASE_UNPUBLISHED");
+  }
+
+  const bucket = resolveApkBucket(env);
+  if (!bucket) {
+    throw new HttpError(503, "Cloudflare R2 APK_BUCKET binding is not configured.", "R2_NOT_BOUND");
+  }
+  const object = await bucket.get(release.r2_object_key);
+  if (!object) {
+    throw new HttpError(404, "APK binary missing from Cloudflare R2 storage.", "R2_OBJECT_MISSING");
+  }
+
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE app_releases SET download_count = download_count + 1, updated_at = ? WHERE release_id = ?"
+  )
+    .bind(now, release.release_id)
+    .run();
+
+  if (callerUid) {
+    await env.DB.prepare(
+      `INSERT INTO app_update_events (id, release_id, user_id, to_version_code, event_type, details, created_at)
+       VALUES (?, ?, ?, ?, 'DOWNLOAD_AUTHORIZED', ?, ?)`
+    )
+      .bind(randomId("updev"), release.release_id, callerUid, Number(release.version_code || 0), release.r2_object_key, now)
+      .run();
+  }
+
+  const fileName = `ludo-hero-v${release.version_name}-vc${release.version_code}.apk`.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const cors = getCorsHeaders(request, env);
+  return new Response(object.body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/vnd.android.package-archive",
+      "Content-Disposition": `attachment; filename="${fileName}"`,
+      "Content-Length": String(object.size ?? release.apk_file_size),
+      "X-Apk-Sha256": String(release.apk_sha256 || ""),
+      "X-Apk-Version-Code": String(release.version_code || 0),
+      "Cache-Control": "public, max-age=300",
+      ...cors,
+    },
+  });
+}
+
+async function handleAppUpdateTelemetry(request, env) {
+  await ensureAppUpdateSchema(env.DB);
+  let callerUid = "";
+  const authHeader = String(request.headers.get("Authorization") || "");
+  if (authHeader.startsWith("Bearer ")) {
+    try {
+      const auth = await requireAuth(request, env);
+      callerUid = auth.uid;
+    } catch {
+      callerUid = "";
+    }
+  }
+  const body = await readJsonBody(request);
+  const eventType = String(body.eventType || "").trim().toUpperCase().slice(0, 48);
+  const allowedEvents = new Set([
+    "DOWNLOAD_STARTED",
+    "DOWNLOAD_COMPLETED",
+    "DOWNLOAD_FAILED",
+    "SHA256_MISMATCH",
+    "CERT_MISMATCH",
+    "INSTALL_STARTED",
+    "INSTALL_SUCCESS",
+    "INSTALL_CANCELLED",
+    "INSTALL_FAILED",
+  ]);
+  if (!allowedEvents.has(eventType)) {
+    throw new HttpError(400, "Invalid update telemetry eventType");
+  }
+  const releaseId = String(body.releaseId || "").trim().slice(0, 80);
+  const fromVc = Math.max(0, Math.trunc(Number(body.fromVersionCode || 0)));
+  const toVc = Math.max(0, Math.trunc(Number(body.toVersionCode || 0)));
+  const details = String(body.details || "").trim().slice(0, 300);
+  const now = Date.now();
+
+  await env.DB.prepare(
+    `INSERT INTO app_update_events (id, release_id, user_id, from_version_code, to_version_code, event_type, details, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(randomId("updev"), releaseId, callerUid, fromVc, toVc, eventType, details, now)
+    .run();
+
+  if (releaseId) {
+    if (eventType === "INSTALL_STARTED") {
+      await env.DB.prepare("UPDATE app_releases SET install_started_count = install_started_count + 1, updated_at = ? WHERE release_id = ?")
+        .bind(now, releaseId)
+        .run();
+    } else if (eventType === "INSTALL_SUCCESS") {
+      await env.DB.prepare("UPDATE app_releases SET install_completed_count = install_completed_count + 1, updated_at = ? WHERE release_id = ?")
+        .bind(now, releaseId)
+        .run();
+    } else if (eventType === "INSTALL_FAILED" || eventType === "SHA256_MISMATCH" || eventType === "CERT_MISMATCH" || eventType === "DOWNLOAD_FAILED") {
+      await env.DB.prepare("UPDATE app_releases SET install_failed_count = install_failed_count + 1, updated_at = ? WHERE release_id = ?")
+        .bind(now, releaseId)
+        .run();
+    }
+  }
+
+  return jsonResponse({ recorded: true, eventType }, 200, request, env);
+}
+
+async function handleAdminGetAppUpdatesState(request, env) {
+  await requireAdmin(request, env);
+  const cfg = await getAppUpdateConfig(env.DB);
+  const settings = await getSettings(env.DB);
+  const releasesRes = await env.DB.prepare(
+    "SELECT * FROM app_releases ORDER BY version_code DESC, created_at DESC LIMIT 40"
+  ).all();
+  const releases = (releasesRes.results || []).map((r) => serializeAppRelease(r, request.url, env));
+  const statsRow = await env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(download_count), 0) AS totalDownloads,
+       COALESCE(SUM(install_started_count), 0) AS totalInstallStarted,
+       COALESCE(SUM(install_completed_count), 0) AS totalInstallCompleted,
+       COALESCE(SUM(install_failed_count), 0) AS totalInstallFailed
+     FROM app_releases`
+  ).first();
+  const activeUsersRow = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM users").first();
+  const logsRes = await env.DB.prepare(
+    `SELECT * FROM admin_logs
+     WHERE action LIKE '%APP_%' OR action LIKE '%RELEASE%' OR action LIKE '%MAINTENANCE%'
+     ORDER BY created_at DESC LIMIT 40`
+  ).all();
+  const checklist = await computeReleaseReadyChecklist(env.DB, env);
+  const now = Date.now();
+
+  return jsonResponse(
+    {
+      config: serializeAppUpdateConfig(cfg, request.url, env),
+      releases,
+      checklist,
+      maintenance: serializeMaintenanceState(settings, now),
+      statistics: {
+        totalDownloads: Number(statsRow?.totalDownloads || 0),
+        totalInstallStarted: Number(statsRow?.totalInstallStarted || 0),
+        totalInstallCompleted: Number(statsRow?.totalInstallCompleted || 0),
+        totalInstallFailed: Number(statsRow?.totalInstallFailed || 0),
+        totalRegisteredPlayers: Number(activeUsersRow?.cnt || 0),
+      },
+      auditLogs: logsRes.results || [],
+      r2Configured: Boolean(resolveApkBucket(env)),
+      serverTimeMs: now,
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminUploadApk(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  await ensureAppUpdateSchema(env.DB);
+  const bucket = resolveApkBucket(env);
+  if (!bucket) {
+    throw new HttpError(503, "Cloudflare R2 APK_BUCKET binding is not configured on this Worker.", "R2_NOT_BOUND");
+  }
+
+  const contentType = String(request.headers.get("Content-Type") || "").toLowerCase();
+  let versionName = "";
+  let versionCode = 0;
+  let minRequiredVersionCode = 1;
+  let packageName = "";
+  let signingCertSha256 = "";
+  let releaseNotes = "";
+  let apkBytes = null;
+  let originalFileName = "ludo-hero-release.apk";
+
+  if (contentType.includes("multipart/form-data")) {
+    const form = await request.formData();
+    const fileField = form.get("apk");
+    if (!fileField || typeof fileField.arrayBuffer !== "function") {
+      throw new HttpError(400, "APK file field ('apk') is required.", "MISSING_APK_FILE");
+    }
+    const buf = await fileField.arrayBuffer();
+    apkBytes = new Uint8Array(buf);
+    originalFileName = String(fileField.name || "ludo-hero-release.apk").slice(0, 120);
+    versionName = String(form.get("versionName") || "").trim();
+    versionCode = Math.trunc(Number(form.get("versionCode") || 0));
+    minRequiredVersionCode = Math.max(1, Math.trunc(Number(form.get("minRequiredVersionCode") || 1)));
+    packageName = String(form.get("packageName") || "").trim();
+    signingCertSha256 = normalizeCertSha256(form.get("signingCertSha256") || "");
+    releaseNotes = String(form.get("releaseNotes") || "").trim().slice(0, 2000);
+  } else {
+    const body = await readJsonBody(request, 25 * 1024 * 1024);
+    const b64 = String(body.apkBase64 || "").trim();
+    if (!b64) {
+      throw new HttpError(400, "Multipart 'apk' file or JSON 'apkBase64' is required.", "MISSING_APK_FILE");
+    }
+    const bin = atob(b64);
+    apkBytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) apkBytes[i] = bin.charCodeAt(i);
+    versionName = String(body.versionName || "").trim();
+    versionCode = Math.trunc(Number(body.versionCode || 0));
+    minRequiredVersionCode = Math.max(1, Math.trunc(Number(body.minRequiredVersionCode || 1)));
+    packageName = String(body.packageName || "").trim();
+    signingCertSha256 = normalizeCertSha256(body.signingCertSha256 || "");
+    releaseNotes = String(body.releaseNotes || "").trim().slice(0, 2000);
+  }
+
+  if (!versionName || !Number.isInteger(versionCode) || versionCode < 1) {
+    throw new HttpError(400, "Valid versionName and versionCode (>= 1) are required.", "INVALID_VERSION_METADATA");
+  }
+
+  const cfg = await getAppUpdateConfig(env.DB);
+  const expectedPkg = String(cfg.package_name || env.APP_PACKAGE_NAME || DEFAULT_APP_PACKAGE_NAME).trim();
+  const resolvedPkg = packageName || expectedPkg;
+
+  const zipInspection = inspectZipApkBytes(apkBytes);
+  const validationErrors = [...zipInspection.errors];
+  if (resolvedPkg !== expectedPkg) {
+    validationErrors.push(`Package name mismatch: expected ${expectedPkg}, got ${resolvedPkg}.`);
+  }
+  const pinnedCert = normalizeCertSha256(cfg.allowed_signing_cert_sha256 || env.APP_SIGNING_CERT_SHA256 || "");
+  if (pinnedCert && signingCertSha256 && pinnedCert !== signingCertSha256) {
+    validationErrors.push(`Signing certificate mismatch: uploaded APK will fail Android in-place upgrade.`);
+  }
+  if (minRequiredVersionCode > versionCode) {
+    validationErrors.push(`Min Required Version Code (${minRequiredVersionCode}) cannot exceed uploaded Version Code (${versionCode}).`);
+  }
+
+  const computedSha256 = await sha256HexBytes(apkBytes);
+  const fileSize = apkBytes.byteLength;
+  const safeVersionSlug = versionName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const releaseId = randomId(`rel_vc${versionCode}`);
+  const r2Key = `releases/ludo-hero-v${safeVersionSlug}-vc${versionCode}-${releaseId.slice(-6)}.apk`;
+
+  if (validationErrors.length > 0) {
+    const nowErr = Date.now();
+    await writeAdminAuditLog(
+      env.DB,
+      adminAuth,
+      "APP_APK_UPLOAD_REJECTED",
+      releaseId,
+      `${versionName} (${versionCode})`,
+      validationErrors.join(" | ")
+    );
+    return jsonResponse(
+      {
+        uploaded: false,
+        validationStatus: "FAILED",
+        errors: validationErrors,
+        inspection: zipInspection,
+        apkSha256: computedSha256,
+        apkFileSize: fileSize,
+      },
+      400,
+      request,
+      env
+    );
+  }
+
+  // Upload binary to Cloudflare R2 & verify via head()
+  await bucket.put(r2Key, apkBytes, {
+    httpMetadata: { contentType: "application/vnd.android.package-archive" },
+    customMetadata: {
+      releaseId,
+      packageName: resolvedPkg,
+      versionName,
+      versionCode: String(versionCode),
+      sha256: computedSha256,
+      signingCertSha256,
+      uploadedBy: adminAuth.email,
+    },
+  });
+
+  const headCheck = await bucket.head(r2Key);
+  if (!headCheck) {
+    throw new HttpError(500, "R2 upload verification failed: uploaded object not readable via head().", "R2_VERIFY_FAILED");
+  }
+
+  const now = Date.now();
+  const resolvedUrl = resolveHttpsApkUrl(request.url, env, { release_id: releaseId, r2_object_key: r2Key });
+  await env.DB.prepare(
+    `INSERT INTO app_releases (
+      release_id, package_name, version_name, version_code, min_required_version_code,
+      r2_object_key, apk_url, apk_sha256, apk_file_size, signing_cert_sha256, release_notes,
+      validation_status, validation_errors_json, validation_details_json, status,
+      force_update, optional_update, install_tested, uploaded_by_uid, uploaded_by_email,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PASSED', '[]', ?, 'VALIDATED', 0, 1, 0, ?, ?, ?, ?)`
+  )
+    .bind(
+      releaseId,
+      resolvedPkg,
+      versionName,
+      versionCode,
+      minRequiredVersionCode,
+      r2Key,
+      resolvedUrl,
+      computedSha256,
+      fileSize,
+      signingCertSha256,
+      releaseNotes,
+      JSON.stringify({ ...zipInspection, originalFileName }),
+      adminAuth.uid,
+      adminAuth.email,
+      now,
+      now
+    )
+    .run();
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "APP_APK_UPLOADED",
+    releaseId,
+    `v${versionName} (${versionCode})`,
+    `key=${r2Key}, size=${fileSize}, sha256=${computedSha256.slice(0, 16)}...`
+  );
+
+  const row = await env.DB.prepare("SELECT * FROM app_releases WHERE release_id = ?").bind(releaseId).first();
+  const checklist = await computeReleaseReadyChecklist(env.DB, env);
+  return jsonResponse(
+    {
+      uploaded: true,
+      release: serializeAppRelease(row, request.url, env),
+      checklist,
+    },
+    201,
+    request,
+    env
+  );
+}
+
+async function handleAdminPublishRelease(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  await ensureAppUpdateSchema(env.DB);
+  const body = await readJsonBody(request);
+  const releaseId = String(body.releaseId || "").trim();
+  if (!releaseId) throw new HttpError(400, "releaseId is required");
+
+  const release = await env.DB.prepare("SELECT * FROM app_releases WHERE release_id = ?").bind(releaseId).first();
+  if (!release) throw new HttpError(404, "Release not found");
+  if (release.validation_status !== "PASSED") {
+    throw new HttpError(400, "Cannot publish an APK release that has not passed validation.", "APK_VALIDATION_FAILED");
+  }
+
+  const bucket = resolveApkBucket(env);
+  if (bucket) {
+    const headObj = await bucket.head(release.r2_object_key);
+    if (!headObj) {
+      throw new HttpError(409, "Cannot publish: R2 object is missing.", "R2_OBJECT_MISSING");
+    }
+  }
+
+  const cfg = await getAppUpdateConfig(env.DB);
+  const forceUpdate = body.forceUpdate !== undefined ? (body.forceUpdate ? 1 : 0) : Number(cfg.force_update || 0);
+  const optionalUpdate = body.optionalUpdate !== undefined ? (body.optionalUpdate ? 1 : 0) : 1;
+  const minRequiredVc = clamp(
+    body.minRequiredVersionCode ?? release.min_required_version_code ?? cfg.min_required_version_code ?? 1,
+    1,
+    Number(release.version_code)
+  );
+  const releaseNotes = body.releaseNotes !== undefined
+    ? String(body.releaseNotes || "").trim().slice(0, 2000)
+    : String(release.release_notes || "").trim();
+  const provider = String(body.distributionProvider || cfg.distribution_provider || "CLOUDFLARE_R2").toUpperCase() === "GOOGLE_PLAY"
+    ? "GOOGLE_PLAY"
+    : "CLOUDFLARE_R2";
+  const playStoreUrl = body.playStoreUrl !== undefined ? String(body.playStoreUrl || "").trim() : String(cfg.play_store_url || "");
+  const pinnedCert = normalizeCertSha256(cfg.allowed_signing_cert_sha256 || release.signing_cert_sha256 || "");
+  const resolvedUrl = resolveHttpsApkUrl(request.url, env, release);
+  const now = Date.now();
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE app_releases SET status = 'ROLLED_BACK', updated_at = ?
+       WHERE status = 'PUBLISHED' AND release_id != ?`
+    ).bind(now, releaseId),
+    env.DB.prepare(
+      `UPDATE app_releases SET
+         status = 'PUBLISHED',
+         min_required_version_code = ?,
+         release_notes = ?,
+         force_update = ?,
+         optional_update = ?,
+         apk_url = ?,
+         published_by_uid = ?,
+         published_at = ?,
+         updated_at = ?
+       WHERE release_id = ?`
+    ).bind(minRequiredVc, releaseNotes, forceUpdate, optionalUpdate, resolvedUrl, adminAuth.uid, now, now, releaseId),
+    env.DB.prepare(
+      `UPDATE app_update_config SET
+         distribution_provider = ?,
+         package_name = ?,
+         allowed_signing_cert_sha256 = ?,
+         active_release_id = ?,
+         latest_version_name = ?,
+         latest_version_code = ?,
+         min_required_version_code = ?,
+         force_update = ?,
+         optional_update = ?,
+         release_notes = ?,
+         apk_url = ?,
+         r2_object_key = ?,
+         apk_sha256 = ?,
+         apk_file_size = ?,
+         play_store_url = ?,
+         updated_by_uid = ?,
+         updated_by_email = ?,
+         updated_at = ?
+       WHERE config_id = 'appUpdate'`
+    ).bind(
+      provider,
+      release.package_name,
+      pinnedCert,
+      release.release_id,
+      release.version_name,
+      Number(release.version_code),
+      minRequiredVc,
+      forceUpdate,
+      optionalUpdate,
+      releaseNotes,
+      resolvedUrl,
+      release.r2_object_key,
+      release.apk_sha256,
+      Number(release.apk_file_size),
+      playStoreUrl,
+      adminAuth.uid,
+      adminAuth.email,
+      now
+    ),
+  ]);
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "APP_RELEASE_PUBLISHED",
+    release.release_id,
+    `v${release.version_name} (${release.version_code})`,
+    `force=${forceUpdate}, optional=${optionalUpdate}, minVC=${minRequiredVc}, provider=${provider}`
+  );
+
+  const updatedCfg = await getAppUpdateConfig(env.DB);
+  const updatedRelease = await env.DB.prepare("SELECT * FROM app_releases WHERE release_id = ?").bind(releaseId).first();
+  const checklist = await computeReleaseReadyChecklist(env.DB, env);
+  return jsonResponse(
+    {
+      published: true,
+      config: serializeAppUpdateConfig(updatedCfg, request.url, env),
+      release: serializeAppRelease(updatedRelease, request.url, env),
+      checklist,
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminUpdateAppConfig(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  const cfg = await getAppUpdateConfig(env.DB);
+  const body = await readJsonBody(request);
+  const now = Date.now();
+
+  const latestVc = body.latestVersionCode !== undefined
+    ? Math.max(0, Math.trunc(Number(body.latestVersionCode || 0)))
+    : Number(cfg.latest_version_code || 0);
+  const latestName = body.latestVersionName !== undefined
+    ? String(body.latestVersionName || "").trim().slice(0, 40)
+    : String(cfg.latest_version_name || "");
+  const minVc = body.minRequiredVersionCode !== undefined
+    ? clamp(body.minRequiredVersionCode, 1, Math.max(1, latestVc || 999999))
+    : Number(cfg.min_required_version_code || 1);
+  const forceUpdate = body.forceUpdate !== undefined ? (body.forceUpdate ? 1 : 0) : Number(cfg.force_update || 0);
+  const optionalUpdate = body.optionalUpdate !== undefined ? (body.optionalUpdate ? 1 : 0) : Number(cfg.optional_update ?? 1);
+  const releaseNotes = body.releaseNotes !== undefined
+    ? String(body.releaseNotes || "").trim().slice(0, 2000)
+    : String(cfg.release_notes || "");
+  const provider = body.distributionProvider !== undefined
+    ? (String(body.distributionProvider).toUpperCase() === "GOOGLE_PLAY" ? "GOOGLE_PLAY" : "CLOUDFLARE_R2")
+    : String(cfg.distribution_provider || "CLOUDFLARE_R2");
+  const playStoreUrl = body.playStoreUrl !== undefined
+    ? String(body.playStoreUrl || "").trim().slice(0, 300)
+    : String(cfg.play_store_url || "");
+  const allowedCert = body.allowedSigningCertSha256 !== undefined
+    ? normalizeCertSha256(body.allowedSigningCertSha256)
+    : String(cfg.allowed_signing_cert_sha256 || "");
+
+  await env.DB.prepare(
+    `UPDATE app_update_config SET
+       distribution_provider = ?,
+       allowed_signing_cert_sha256 = ?,
+       latest_version_name = ?,
+       latest_version_code = ?,
+       min_required_version_code = ?,
+       force_update = ?,
+       optional_update = ?,
+       release_notes = ?,
+       play_store_url = ?,
+       updated_by_uid = ?,
+       updated_by_email = ?,
+       updated_at = ?
+     WHERE config_id = 'appUpdate'`
+  )
+    .bind(
+      provider,
+      allowedCert,
+      latestName,
+      latestVc,
+      minVc,
+      forceUpdate,
+      optionalUpdate,
+      releaseNotes,
+      playStoreUrl,
+      adminAuth.uid,
+      adminAuth.email,
+      now
+    )
+    .run();
+
+  if (cfg.active_release_id) {
+    await env.DB.prepare(
+      `UPDATE app_releases SET min_required_version_code = ?, force_update = ?, optional_update = ?, release_notes = ?, updated_at = ?
+       WHERE release_id = ?`
+    )
+      .bind(minVc, forceUpdate, optionalUpdate, releaseNotes, now, cfg.active_release_id)
+      .run();
+  }
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "APP_UPDATE_CONFIG_CHANGED",
+    "appUpdate",
+    `v${latestName} (${latestVc})`,
+    `force=${forceUpdate}, optional=${optionalUpdate}, minVC=${minVc}, provider=${provider}`
+  );
+
+  const updatedCfg = await getAppUpdateConfig(env.DB);
+  const checklist = await computeReleaseReadyChecklist(env.DB, env);
+  return jsonResponse(
+    {
+      updated: true,
+      config: serializeAppUpdateConfig(updatedCfg, request.url, env),
+      checklist,
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminUnpublishRelease(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  const cfg = await getAppUpdateConfig(env.DB);
+  const body = await readJsonBody(request);
+  const releaseId = String(body.releaseId || cfg.active_release_id || "").trim();
+  const now = Date.now();
+
+  if (releaseId) {
+    await env.DB.prepare(
+      "UPDATE app_releases SET status = 'UNPUBLISHED', updated_at = ? WHERE release_id = ?"
+    )
+      .bind(now, releaseId)
+      .run();
+  }
+  if (!releaseId || releaseId === cfg.active_release_id) {
+    await env.DB.prepare(
+      `UPDATE app_update_config SET
+         active_release_id = '',
+         apk_url = '',
+         r2_object_key = '',
+         apk_sha256 = '',
+         apk_file_size = 0,
+         updated_by_uid = ?,
+         updated_by_email = ?,
+         updated_at = ?
+       WHERE config_id = 'appUpdate'`
+    )
+      .bind(adminAuth.uid, adminAuth.email, now)
+      .run();
+  }
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "APP_RELEASE_UNPUBLISHED",
+    releaseId || "appUpdate",
+    `v${cfg.latest_version_name} (${cfg.latest_version_code})`,
+    "Unpublished active update release without deleting historical R2 artifact"
+  );
+
+  const updatedCfg = await getAppUpdateConfig(env.DB);
+  return jsonResponse({ unpublished: true, config: serializeAppUpdateConfig(updatedCfg, request.url, env) }, 200, request, env);
+}
+
+async function handleAdminRollbackRelease(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  const body = await readJsonBody(request);
+  const targetReleaseId = String(body.releaseId || "").trim();
+  if (!targetReleaseId) throw new HttpError(400, "Target releaseId is required for rollback");
+
+  const target = await env.DB.prepare("SELECT * FROM app_releases WHERE release_id = ?").bind(targetReleaseId).first();
+  if (!target) throw new HttpError(404, "Target release not found");
+  if (target.validation_status !== "PASSED") {
+    throw new HttpError(400, "Target rollback release did not pass validation");
+  }
+
+  const cfg = await getAppUpdateConfig(env.DB);
+  const minRequiredVc = clamp(
+    body.minRequiredVersionCode ?? Math.min(Number(cfg.min_required_version_code || 1), Number(target.version_code)),
+    1,
+    Number(target.version_code)
+  );
+  const forceUpdate = body.forceUpdate !== undefined ? (body.forceUpdate ? 1 : 0) : Number(target.force_update || 0);
+  const optionalUpdate = body.optionalUpdate !== undefined ? (body.optionalUpdate ? 1 : 0) : Number(target.optional_update ?? 1);
+  const resolvedUrl = resolveHttpsApkUrl(request.url, env, target);
+  const now = Date.now();
+
+  await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE app_releases SET status = 'ROLLED_BACK', updated_at = ? WHERE status = 'PUBLISHED' AND release_id != ?"
+    ).bind(now, targetReleaseId),
+    env.DB.prepare(
+      "UPDATE app_releases SET status = 'PUBLISHED', force_update = ?, optional_update = ?, min_required_version_code = ?, updated_at = ? WHERE release_id = ?"
+    ).bind(forceUpdate, optionalUpdate, minRequiredVc, now, targetReleaseId),
+    env.DB.prepare(
+      `UPDATE app_update_config SET
+         active_release_id = ?,
+         latest_version_name = ?,
+         latest_version_code = ?,
+         min_required_version_code = ?,
+         force_update = ?,
+         optional_update = ?,
+         release_notes = ?,
+         apk_url = ?,
+         r2_object_key = ?,
+         apk_sha256 = ?,
+         apk_file_size = ?,
+         updated_by_uid = ?,
+         updated_by_email = ?,
+         updated_at = ?
+       WHERE config_id = 'appUpdate'`
+    ).bind(
+      target.release_id,
+      target.version_name,
+      Number(target.version_code),
+      minRequiredVc,
+      forceUpdate,
+      optionalUpdate,
+      target.release_notes || "",
+      resolvedUrl,
+      target.r2_object_key,
+      target.apk_sha256,
+      Number(target.apk_file_size),
+      adminAuth.uid,
+      adminAuth.email,
+      now
+    ),
+  ]);
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "APP_RELEASE_ROLLBACK",
+    target.release_id,
+    `v${target.version_name} (${target.version_code})`,
+    `Rolled back from active=${cfg.active_release_id} to ${target.release_id}`
+  );
+
+  const updatedCfg = await getAppUpdateConfig(env.DB);
+  const checklist = await computeReleaseReadyChecklist(env.DB, env);
+  return jsonResponse(
+    {
+      rolledBack: true,
+      config: serializeAppUpdateConfig(updatedCfg, request.url, env),
+      checklist,
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminMarkReleaseTested(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  const body = await readJsonBody(request);
+  const cfg = await getAppUpdateConfig(env.DB);
+  const releaseId = String(body.releaseId || cfg.active_release_id || "").trim();
+  if (!releaseId) throw new HttpError(404, "No releaseId provided or active");
+  const tested = body.tested !== false ? 1 : 0;
+  const now = Date.now();
+  await env.DB.prepare("UPDATE app_releases SET install_tested = ?, updated_at = ? WHERE release_id = ?")
+    .bind(tested, now, releaseId)
+    .run();
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "APP_RELEASE_MARK_TESTED",
+    releaseId,
+    tested === 1 ? "TESTED" : "UNVERIFIED",
+    `Admin marked release install_tested=${tested}`
+  );
+  const checklist = await computeReleaseReadyChecklist(env.DB, env);
+  return jsonResponse({ releaseId, installTested: tested === 1, checklist }, 200, request, env);
+}
+
+async function handleAdminReleaseReady(request, env) {
+  await requireAdmin(request, env);
+  const checklist = await computeReleaseReadyChecklist(env.DB, env);
+  return jsonResponse({ checklist }, 200, request, env);
+}
+
 async function routeRequest(request, env) {
   if (request.method === "OPTIONS") {
     const cors = getCorsHeaders(request, env);
@@ -7101,6 +8529,47 @@ async function routeRequest(request, env) {
   if ((m = path.match(/^\/api\/admin\/campaigns\/([^/]+)$/)) && (method === "GET" || method === "PATCH")) {
     return handleAdminCampaigns(request, runtimeEnv, m[1], "");
   }
+  // App Update, Cloudflare R2 APK Downloads & Release Management
+  if (method === "GET" && path === "/api/app/version-check") {
+    return handlePublicVersionCheck(request, runtimeEnv);
+  }
+  if (method === "GET" && path === "/api/app/update-config") {
+    return handlePublicUpdateConfig(request, runtimeEnv);
+  }
+  if (method === "POST" && path === "/api/app/download-token") {
+    return handleRequestDownloadToken(request, runtimeEnv);
+  }
+  if ((m = path.match(/^\/api\/app\/download\/([^/]+)$/)) && method === "GET") {
+    return handleDownloadReleaseApk(request, runtimeEnv, decodeURIComponent(m[1]));
+  }
+  if (method === "POST" && path === "/api/app/update-telemetry") {
+    return handleAppUpdateTelemetry(request, runtimeEnv);
+  }
+  if (method === "GET" && path === "/api/admin/app-updates/state") {
+    return handleAdminGetAppUpdatesState(request, runtimeEnv);
+  }
+  if (method === "POST" && path === "/api/admin/app-updates/upload") {
+    return handleAdminUploadApk(request, runtimeEnv);
+  }
+  if (method === "POST" && path === "/api/admin/app-updates/publish") {
+    return handleAdminPublishRelease(request, runtimeEnv);
+  }
+  if ((method === "PUT" || method === "POST") && path === "/api/admin/app-updates/config") {
+    return handleAdminUpdateAppConfig(request, runtimeEnv);
+  }
+  if (method === "POST" && path === "/api/admin/app-updates/unpublish") {
+    return handleAdminUnpublishRelease(request, runtimeEnv);
+  }
+  if (method === "POST" && path === "/api/admin/app-updates/rollback") {
+    return handleAdminRollbackRelease(request, runtimeEnv);
+  }
+  if (method === "POST" && path === "/api/admin/app-updates/mark-tested") {
+    return handleAdminMarkReleaseTested(request, runtimeEnv);
+  }
+  if (method === "GET" && path === "/api/admin/app-updates/release-ready") {
+    return handleAdminReleaseReady(request, runtimeEnv);
+  }
+
   if ((m = path.match(/^\/api\/admin\/campaigns\/([^/]+)\/(engagements|stats|cancel|dispatch|send|schedule)$/)) && (method === "GET" || method === "POST")) {
     return handleAdminCampaigns(request, runtimeEnv, m[1], m[2]);
   }
@@ -7147,4 +8616,7 @@ export {
   resolveChannelIdForCategory,
   isCategoryOptedIn,
   processScheduledCampaigns,
+  inspectZipApkBytes,
+  evaluateVersionUpdateRequirement,
+  computeReleaseReadyChecklist,
 };
