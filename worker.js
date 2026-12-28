@@ -4384,6 +4384,7 @@ const MAX_NOTIF_DATA_URI_LEN = 160_000;
 const fcmTokenCache = new Map();
 const tokenRegisterRateMap = new Map();
 const notificationSchemaReadyDbs = new WeakSet();
+const claimableRewardsSchemaReadyDbs = new WeakSet();
 
 function sanitizeDeepLinkTarget(raw) {
   const upper = String(raw || "").trim().toUpperCase();
@@ -5231,6 +5232,19 @@ function serializePreferences(row, userId) {
 
 function serializeInboxMessage(row) {
   const tabRaw = normalizeInboxTabFilter(row.tab_group);
+  const now = Date.now();
+  const rawRewardStatus = String(row.reward_status || "").toUpperCase();
+  const rewardExpiresAt = Number(row.reward_expires_at || 0);
+  const resolvedRewardStatus =
+    rawRewardStatus === "PENDING" && rewardExpiresAt > 0 && now >= rewardExpiresAt
+      ? "EXPIRED"
+      : rawRewardStatus;
+  const effectiveCtaText =
+    resolvedRewardStatus === "CLAIMED"
+      ? "CLAIMED"
+      : resolvedRewardStatus === "EXPIRED"
+        ? "EXPIRED"
+        : row.cta_text || "";
   return {
     id: row.message_id,
     messageId: row.message_id,
@@ -5243,11 +5257,17 @@ function serializeInboxMessage(row) {
     category: row.category || "NEW_GAME_UPDATES",
     tabGroup: tabRaw || resolveTabGroupForCategory(row.category),
     bannerImageUrl: row.banner_image_url || "",
-    ctaText: row.cta_text || "",
-    actionText: row.action_text || row.cta_text || "",
+    ctaText: effectiveCtaText,
+    actionText: resolvedRewardStatus ? effectiveCtaText : (row.action_text || row.cta_text || ""),
     deepLinkTarget: row.deep_link_target || "INBOX",
     offerLabel: row.offer_label || "",
     rewardInfo: row.reward_info || "",
+    rewardId: row.reward_id || "",
+    rewardType: row.reward_type || "",
+    rewardAmount: Number(row.reward_amount || 0),
+    rewardStatus: resolvedRewardStatus,
+    claimedAt: Number(row.reward_claimed_at || 0),
+    transactionReference: row.reward_tx_ref || "",
     priority: row.priority || "NORMAL",
     fcmMessageId: row.fcm_message_id || "",
     read: Number(row.read || 0) !== 0,
@@ -5267,6 +5287,7 @@ function serializeInboxMessage(row) {
 async function handleGetInbox(request, env) {
   const auth = await requireAuth(request, env);
   await ensureNotificationSchema(env.DB);
+  await ensureClaimableRewardsSchema(env.DB);
   const url = new URL(request.url);
   const now = Date.now();
   const limit = clamp(url.searchParams.get("limit") ?? 30, 1, 100);
@@ -5276,32 +5297,45 @@ async function handleGetInbox(request, env) {
   const unreadOnly = url.searchParams.get("unreadOnly") === "true" || tabFilter === "UNREAD";
 
   const whereParts = [
-    "user_id = ?",
-    "deleted = 0",
-    "(visible_from_epoch_ms = 0 OR visible_from_epoch_ms <= ?)",
-    "(expires_at_epoch_ms = 0 OR expires_at_epoch_ms > ?)",
+    "im.user_id = ?",
+    "im.deleted = 0",
+    "(im.visible_from_epoch_ms = 0 OR im.visible_from_epoch_ms <= ?)",
+    "(im.expires_at_epoch_ms = 0 OR im.expires_at_epoch_ms > ?)",
   ];
   const binds = [auth.uid, now, now];
 
   if (unreadOnly) {
-    whereParts.push("read = 0");
+    whereParts.push("im.read = 0");
   }
   if (tabFilter && tabFilter !== "ALL" && tabFilter !== "UNREAD") {
     if (tabFilter === "ANNOUNCEMENTS") {
-      whereParts.push("(tab_group = 'ANNOUNCEMENTS' OR tab_group = 'SYSTEM')");
+      whereParts.push("(im.tab_group = 'ANNOUNCEMENTS' OR im.tab_group = 'SYSTEM')");
     } else {
-      whereParts.push("tab_group = ?");
+      whereParts.push("im.tab_group = ?");
       binds.push(tabFilter);
     }
   }
   if (categoryFilter) {
-    whereParts.push("category = ?");
+    whereParts.push("im.category = ?");
     binds.push(categoryFilter);
   }
 
   const whereSql = whereParts.join(" AND ");
   const rows = await env.DB.prepare(
-    `SELECT * FROM inbox_messages WHERE ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+    `SELECT im.*,
+            cr.reward_id AS reward_id,
+            cr.reward_type AS reward_type,
+            cr.amount AS reward_amount,
+            cr.status AS reward_status,
+            cr.claimed_at AS reward_claimed_at,
+            cr.expires_at AS reward_expires_at,
+            cr.transaction_reference AS reward_tx_ref
+     FROM inbox_messages im
+     LEFT JOIN claimable_rewards cr
+       ON cr.reward_id = im.event_id AND cr.user_id = im.user_id
+     WHERE ${whereSql}
+     ORDER BY im.created_at DESC
+     LIMIT ? OFFSET ?`
   )
     .bind(...binds, limit + 1, offset)
     .all();
@@ -5718,6 +5752,442 @@ async function handleAdminAdjustWallet(request, env, targetUid) {
   return jsonResponse(
     {
       updated: true,
+      user: serializeUser(freshUser, freshWallet),
+      wallet: serializeWallet(freshWallet, freshUser),
+    },
+    200,
+    request,
+    env
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Claimable Coin & Diamond Reward System (Admin Send -> PENDING -> Atomic Claim)
+// ---------------------------------------------------------------------------
+
+async function ensureClaimableRewardsSchema(db) {
+  if (!db || claimableRewardsSchemaReadyDbs.has(db)) return;
+  try {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS claimable_rewards (
+          reward_id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          user_name TEXT NOT NULL DEFAULT '',
+          reward_type TEXT NOT NULL CHECK (reward_type IN ('COIN', 'DIAMOND')),
+          amount INTEGER NOT NULL CHECK (amount > 0),
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'CLAIMED', 'EXPIRED')),
+          created_at INTEGER NOT NULL,
+          claimed_at INTEGER NOT NULL DEFAULT 0,
+          expires_at INTEGER NOT NULL DEFAULT 0,
+          transaction_reference TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT '',
+          inbox_message_id TEXT NOT NULL DEFAULT '',
+          idempotency_key TEXT NOT NULL DEFAULT ''
+        )`
+      )
+      .run();
+    await db
+      .prepare("CREATE INDEX IF NOT EXISTS idx_claimable_rewards_user ON claimable_rewards(user_id, status, created_at DESC)")
+      .run();
+    await db
+      .prepare("CREATE INDEX IF NOT EXISTS idx_claimable_rewards_status ON claimable_rewards(status, created_at DESC)")
+      .run();
+    await db
+      .prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_claimable_rewards_idem ON claimable_rewards(created_by, idempotency_key) WHERE idempotency_key != ''")
+      .run();
+  } catch {
+    // Best-effort idempotent DDL for older live D1 instances
+  }
+  claimableRewardsSchemaReadyDbs.add(db);
+}
+
+function normalizeClaimableRewardType(raw) {
+  const clean = String(raw || "").trim().toUpperCase();
+  if (clean === "COIN" || clean === "COINS") return "COIN";
+  if (clean === "DIAMOND" || clean === "DIAMONDS" || clean === "GEM" || clean === "GEMS") return "DIAMOND";
+  return "";
+}
+
+function serializeClaimableReward(row, nowMs = Date.now()) {
+  const rawStatus = String(row?.status || "PENDING").toUpperCase();
+  const expiresAt = Number(row?.expires_at || 0);
+  const status = rawStatus === "PENDING" && expiresAt > 0 && nowMs >= expiresAt ? "EXPIRED" : rawStatus;
+  return {
+    rewardId: row.reward_id,
+    userId: row.user_id,
+    userName: row.user_name || "",
+    rewardType: row.reward_type,
+    amount: Number(row.amount || 0),
+    status,
+    createdAt: Number(row.created_at || 0),
+    claimedAt: Number(row.claimed_at || 0),
+    expiresAt,
+    transactionReference: row.transaction_reference || "",
+    createdBy: row.created_by || "",
+    inboxMessageId: row.inbox_message_id || "",
+  };
+}
+
+function buildRewardNotificationCopy(rewardType, amount) {
+  const formatted = Number(amount).toLocaleString("en-US");
+  if (rewardType === "DIAMOND") {
+    return {
+      title: "Congratulations!",
+      description: `You've received ${formatted} Diamonds from LUDO HERO!`,
+      rewardInfo: `💎 +${formatted} Diamonds`,
+      ctaText: "CLAIM",
+    };
+  }
+  return {
+    title: "Congratulations!",
+    description: `You've received ${formatted} Coins from LUDO HERO!`,
+    rewardInfo: `🪙 +${formatted} Coins`,
+    ctaText: "CLAIM",
+  };
+}
+
+async function handleAdminSendReward(request, env) {
+  const adminAuth = await requireAdmin(request, env);
+  await ensureNotificationSchema(env.DB);
+  await ensureClaimableRewardsSchema(env.DB);
+  const body = await readJsonBody(request);
+
+  const targetUid = String(body.userId || body.targetUid || "").trim();
+  if (!targetUid) throw new HttpError(400, "Target userId is required");
+
+  const rewardType = normalizeClaimableRewardType(body.rewardType || body.currency || body.type);
+  if (!rewardType) throw new HttpError(400, "Invalid rewardType. Must be COIN or DIAMOND.");
+
+  const rawAmount = Number(body.amount);
+  if (!Number.isFinite(rawAmount) || !Number.isInteger(rawAmount) || rawAmount <= 0) {
+    throw new HttpError(400, "Reward amount must be a positive whole number.");
+  }
+  const maxAllowed = rewardType === "COIN" ? MAX_ADMIN_COIN_DELTA : MAX_ADMIN_GEM_DELTA;
+  if (rawAmount > maxAllowed) {
+    throw new HttpError(400, `Reward amount exceeds maximum allowed limit (${maxAllowed.toLocaleString("en-US")}).`);
+  }
+
+  const targetUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(targetUid).first();
+  if (!targetUser) throw new HttpError(404, "Target user not found");
+
+  const idempotencyKey = String(body.idempotencyKey || "").trim().slice(0, 128);
+  const now = Date.now();
+
+  // Check idempotency key so accidental double-clicks never create duplicate pending rewards
+  if (idempotencyKey) {
+    const existing = await env.DB.prepare(
+      "SELECT * FROM claimable_rewards WHERE created_by = ? AND idempotency_key = ?"
+    )
+      .bind(adminAuth.uid, idempotencyKey)
+      .first();
+    if (existing) {
+      return jsonResponse(
+        {
+          created: false,
+          duplicate: true,
+          reward: serializeClaimableReward(existing, now),
+          notification: { ok: true, duplicate: true, messageId: existing.inbox_message_id || "" },
+        },
+        200,
+        request,
+        env
+      );
+    }
+  }
+
+  let expiresAt = 0;
+  if (body.expiresAt !== undefined && Number(body.expiresAt) > 0) {
+    const exp = Number(body.expiresAt);
+    if (exp <= now) throw new HttpError(400, "expiresAt must be in the future.");
+    expiresAt = Math.floor(exp);
+  } else if (body.expiresInDays !== undefined && Number(body.expiresInDays) > 0) {
+    const days = clamp(body.expiresInDays, 1, 365);
+    expiresAt = now + days * 24 * 60 * 60 * 1000;
+  }
+
+  const rewardId = randomId("rwd");
+  const userName = String(targetUser.username || "Player").slice(0, 80);
+
+  // Store strictly as PENDING — NEVER credit wallet here!
+  await env.DB.prepare(
+    `INSERT INTO claimable_rewards (
+      reward_id, user_id, user_name, reward_type, amount, status,
+      created_at, claimed_at, expires_at, transaction_reference,
+      created_by, inbox_message_id, idempotency_key
+    ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, 0, ?, '', ?, '', ?)`
+  )
+    .bind(rewardId, targetUid, userName, rewardType, rawAmount, now, expiresAt, adminAuth.uid, idempotencyKey)
+    .run();
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "REWARD_SENT",
+    targetUid,
+    userName,
+    `rewardId=${rewardId}, type=${rewardType}, amount=${rawAmount}, status=PENDING`
+  );
+
+  // Automatically create In-App Inbox message + dispatch FCM HTTP v1 push using rewardId for deduplication
+  const copy = buildRewardNotificationCopy(rewardType, rawAmount);
+  const notifRes = await emitEventNotification(env, {
+    userId: targetUid,
+    eventId: rewardId,
+    title: copy.title,
+    description: copy.description,
+    category: "WALLET_CREDIT",
+    tabGroup: "WALLET",
+    ctaText: copy.ctaText,
+    actionText: copy.ctaText,
+    deepLinkTarget: "INBOX",
+    rewardInfo: copy.rewardInfo,
+    priority: "HIGH",
+    expiresAtEpochMs: expiresAt,
+  });
+
+  if (notifRes?.messageId) {
+    await env.DB.prepare("UPDATE claimable_rewards SET inbox_message_id = ? WHERE reward_id = ?")
+      .bind(notifRes.messageId, rewardId)
+      .run();
+  }
+
+  const saved = await env.DB.prepare("SELECT * FROM claimable_rewards WHERE reward_id = ?").bind(rewardId).first();
+  return jsonResponse(
+    {
+      created: true,
+      reward: serializeClaimableReward(saved, now),
+      notification: notifRes,
+    },
+    201,
+    request,
+    env
+  );
+}
+
+async function handleAdminListRewards(request, env) {
+  await requireAdmin(request, env);
+  await ensureClaimableRewardsSchema(env.DB);
+  const url = new URL(request.url);
+  const now = Date.now();
+  const limit = clamp(url.searchParams.get("limit") ?? 100, 1, 200);
+  const statusFilter = String(url.searchParams.get("status") || "").trim().toUpperCase();
+  const userIdFilter = String(url.searchParams.get("userId") || "").trim();
+
+  // Lazily mark overdue PENDING rewards as EXPIRED so filters/counts are always accurate
+  await env.DB.prepare(
+    "UPDATE claimable_rewards SET status = 'EXPIRED' WHERE status = 'PENDING' AND expires_at > 0 AND expires_at <= ?"
+  )
+    .bind(now)
+    .run();
+
+  const whereParts = [];
+  const binds = [];
+  if (statusFilter && ["PENDING", "CLAIMED", "EXPIRED"].includes(statusFilter)) {
+    whereParts.push("status = ?");
+    binds.push(statusFilter);
+  }
+  if (userIdFilter) {
+    whereParts.push("user_id = ?");
+    binds.push(userIdFilter);
+  }
+  const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+
+  const rows = await env.DB.prepare(
+    `SELECT * FROM claimable_rewards ${whereSql} ORDER BY created_at DESC LIMIT ?`
+  )
+    .bind(...binds, limit)
+    .all();
+
+  const countRow = await env.DB.prepare(
+    `SELECT
+       COUNT(*) AS total_count,
+       SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending_count,
+       SUM(CASE WHEN status = 'CLAIMED' THEN 1 ELSE 0 END) AS claimed_count,
+       SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired_count
+     FROM claimable_rewards`
+  ).first();
+
+  return jsonResponse(
+    {
+      rewards: (rows.results || []).map((r) => serializeClaimableReward(r, now)),
+      counts: {
+        all: Number(countRow?.total_count || 0),
+        pending: Number(countRow?.pending_count || 0),
+        claimed: Number(countRow?.claimed_count || 0),
+        expired: Number(countRow?.expired_count || 0),
+      },
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleListMyRewards(request, env) {
+  const auth = await requireAuth(request, env);
+  await ensureClaimableRewardsSchema(env.DB);
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE claimable_rewards SET status = 'EXPIRED' WHERE user_id = ? AND status = 'PENDING' AND expires_at > 0 AND expires_at <= ?"
+  )
+    .bind(auth.uid, now)
+    .run();
+  const rows = await env.DB.prepare(
+    "SELECT * FROM claimable_rewards WHERE user_id = ? ORDER BY created_at DESC LIMIT 100"
+  )
+    .bind(auth.uid)
+    .all();
+  return jsonResponse(
+    { rewards: (rows.results || []).map((r) => serializeClaimableReward(r, now)) },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleClaimReward(request, env, rewardId) {
+  const auth = await requireAuth(request, env);
+  await ensureNotificationSchema(env.DB);
+  await ensureClaimableRewardsSchema(env.DB);
+
+  const cleanRewardId = String(rewardId || "").trim();
+  if (!cleanRewardId) throw new HttpError(400, "rewardId is required");
+
+  const reward = await env.DB.prepare("SELECT * FROM claimable_rewards WHERE reward_id = ?")
+    .bind(cleanRewardId)
+    .first();
+  if (!reward) throw new HttpError(404, "Reward not found");
+  if (reward.user_id !== auth.uid) {
+    throw new HttpError(403, "You are not authorized to claim this reward.");
+  }
+
+  const now = Date.now();
+  if (reward.status === "CLAIMED") {
+    throw new HttpError(409, "Reward has already been claimed.");
+  }
+  if (reward.status === "EXPIRED") {
+    throw new HttpError(410, "This reward has expired.");
+  }
+  if (Number(reward.expires_at || 0) > 0 && now >= Number(reward.expires_at)) {
+    await env.DB.prepare(
+      "UPDATE claimable_rewards SET status = 'EXPIRED' WHERE reward_id = ? AND status = 'PENDING'"
+    )
+      .bind(cleanRewardId)
+      .run();
+    throw new HttpError(410, "This reward has expired.");
+  }
+
+  const user = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+  if (!user) throw new HttpError(404, "User account not found");
+
+  // Ensure wallets row exists for legacy users before atomic conditional UPDATE
+  const initialRoyal = computeRoyalGems(user);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO wallets (user_id, username, coins, diamonds, gems, royal_gems, status, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(auth.uid, user.username || "Player", Number(user.coins || 0), initialRoyal, initialRoyal, initialRoyal, user.status || "active", now)
+    .run();
+
+  const amount = Number(reward.amount || 0);
+  if (!Number.isInteger(amount) || amount <= 0) {
+    throw new HttpError(400, "Invalid reward record amount.");
+  }
+  const rewardType = normalizeClaimableRewardType(reward.reward_type);
+  if (!rewardType) {
+    throw new HttpError(400, "Invalid reward record type.");
+  }
+
+  const txRef = randomId("rwtx");
+  const txDesc = rewardType === "COIN"
+    ? `Claimed +${amount.toLocaleString("en-US")} Coins from LUDO HERO`
+    : `Claimed +${amount.toLocaleString("en-US")} Diamonds from LUDO HERO`;
+  const currency = rewardType === "COIN" ? "COINS" : "DIAMONDS";
+
+  // Single atomic SQLite/D1 transaction: every mutation is guarded by EXISTS(... status = 'PENDING' ...),
+  // and the reward row is flipped to CLAIMED as the final statement so concurrent duplicate requests
+  // can NEVER double-credit the wallet.
+  const pendingGuardSql =
+    "EXISTS (SELECT 1 FROM claimable_rewards WHERE reward_id = ? AND user_id = ? AND status = 'PENDING' AND (expires_at = 0 OR expires_at > ?))";
+  const guardBinds = [cleanRewardId, auth.uid, now];
+
+  const stmts = [];
+  if (rewardType === "COIN") {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE users SET coins = MIN(?, coins + ?), updated_at = ? WHERE user_id = ? AND ${pendingGuardSql}`
+      ).bind(MAX_COINS, amount, now, auth.uid, ...guardBinds),
+      env.DB.prepare(
+        `UPDATE wallets SET coins = MIN(?, coins + ?), updated_at = ? WHERE user_id = ? AND ${pendingGuardSql}`
+      ).bind(MAX_COINS, amount, now, auth.uid, ...guardBinds),
+      env.DB.prepare(
+        `UPDATE leaderboard SET coins = MIN(?, coins + ?), updated_at = ? WHERE user_id = ? AND ${pendingGuardSql}`
+      ).bind(MAX_COINS, amount, now, auth.uid, ...guardBinds)
+    );
+  } else {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE users SET bonus_gems = MIN(?, bonus_gems + ?), updated_at = ? WHERE user_id = ? AND ${pendingGuardSql}`
+      ).bind(MAX_GEMS, amount, now, auth.uid, ...guardBinds),
+      env.DB.prepare(
+        `UPDATE wallets SET
+           diamonds = MIN(?, diamonds + ?),
+           gems = MIN(?, gems + ?),
+           royal_gems = MIN(?, royal_gems + ?),
+           updated_at = ?
+         WHERE user_id = ? AND ${pendingGuardSql}`
+      ).bind(MAX_GEMS, amount, MAX_GEMS, amount, MAX_GEMS, amount, now, auth.uid, ...guardBinds)
+    );
+  }
+
+  stmts.push(
+    env.DB.prepare(
+      `INSERT INTO transactions (id, user_id, amount, currency, kind, description, reference_id, created_at)
+       SELECT ?, ?, ?, ?, 'ADMIN_ADJUST', ?, ?, ?
+       WHERE ${pendingGuardSql}`
+    ).bind(txRef, auth.uid, amount, currency, txDesc, cleanRewardId, now, ...guardBinds),
+    env.DB.prepare(
+      `UPDATE inbox_messages SET
+         cta_text = 'CLAIMED',
+         action_text = 'CLAIMED',
+         cta_clicked = 1,
+         read = 1,
+         read_at = COALESCE(NULLIF(read_at, 0), ?),
+         updated_at = ?
+       WHERE user_id = ? AND event_id = ? AND ${pendingGuardSql}`
+    ).bind(now, now, auth.uid, cleanRewardId, ...guardBinds),
+    env.DB.prepare(
+      `UPDATE claimable_rewards SET
+         status = 'CLAIMED',
+         claimed_at = ?,
+         transaction_reference = ?
+       WHERE reward_id = ? AND user_id = ? AND status = 'PENDING' AND (expires_at = 0 OR expires_at > ?)`
+    ).bind(now, txRef, cleanRewardId, auth.uid, now)
+  );
+
+  const batchRes = await env.DB.batch(stmts);
+  const claimChanges = Number(batchRes[batchRes.length - 1]?.meta?.changes || 0);
+
+  if (claimChanges !== 1) {
+    const latest = await env.DB.prepare("SELECT status, expires_at FROM claimable_rewards WHERE reward_id = ?")
+      .bind(cleanRewardId)
+      .first();
+    if (latest?.status === "EXPIRED" || (Number(latest?.expires_at || 0) > 0 && now >= Number(latest.expires_at))) {
+      throw new HttpError(410, "This reward has expired.");
+    }
+    throw new HttpError(409, "Reward has already been claimed.");
+  }
+
+  const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(auth.uid).first();
+  const freshWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(auth.uid).first();
+  const freshReward = await env.DB.prepare("SELECT * FROM claimable_rewards WHERE reward_id = ?").bind(cleanRewardId).first();
+
+  return jsonResponse(
+    {
+      claimed: true,
+      transactionReference: txRef,
+      reward: serializeClaimableReward(freshReward, now),
       user: serializeUser(freshUser, freshWallet),
       wallet: serializeWallet(freshWallet, freshUser),
     },
@@ -8495,8 +8965,16 @@ async function routeRequest(request, env) {
     return handleFcmToken(request, runtimeEnv);
   }
 
+  // Claimable Rewards (User)
+  if (method === "GET" && path === "/api/rewards") return handleListMyRewards(request, runtimeEnv);
+  if ((m = path.match(/^\/api\/rewards\/([^/]+)\/claim$/)) && method === "POST") {
+    return handleClaimReward(request, runtimeEnv, decodeURIComponent(m[1]));
+  }
+
   // Admin Console Routes
   if (method === "GET" && path === "/api/admin/users") return handleAdminListUsers(request, runtimeEnv);
+  if (method === "POST" && path === "/api/admin/rewards/send") return handleAdminSendReward(request, runtimeEnv);
+  if (method === "GET" && path === "/api/admin/rewards") return handleAdminListRewards(request, runtimeEnv);
   if ((m = path.match(/^\/api\/admin\/users\/([^/]+)\/wallet$/)) && method === "POST") {
     return handleAdminAdjustWallet(request, runtimeEnv, m[1]);
   }
