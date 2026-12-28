@@ -5634,6 +5634,8 @@ async function handleAdminListUsers(request, env) {
 
 async function handleAdminAdjustWallet(request, env, targetUid) {
   const adminAuth = await requireAdmin(request, env);
+  await ensureNotificationSchema(env.DB);
+  await ensureClaimableRewardsSchema(env.DB);
   const body = await readJsonBody(request);
   const targetUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(targetUid).first();
   if (!targetUser) throw new HttpError(404, "Target user not found");
@@ -5643,115 +5645,149 @@ async function handleAdminAdjustWallet(request, env, targetUid) {
   const curComputed = computeRoyalGems(targetUser);
   const curDiamonds = targetWallet ? Number(targetWallet.diamonds) : curComputed;
 
-  let nextCoins = curCoins;
+  let requestedCoins = curCoins;
   if (body.setCoins !== undefined) {
-    nextCoins = clamp(body.setCoins, 0, MAX_COINS);
+    requestedCoins = clamp(body.setCoins, 0, MAX_COINS);
   } else if (body.coinDelta !== undefined) {
     const delta = clamp(body.coinDelta, -MAX_ADMIN_COIN_DELTA, MAX_ADMIN_COIN_DELTA);
-    nextCoins = clamp(curCoins + delta, 0, MAX_COINS);
+    requestedCoins = clamp(curCoins + delta, 0, MAX_COINS);
   }
 
-  let nextDiamonds = curDiamonds;
-  let explicitBonusGems = null;
+  let requestedDiamonds = curDiamonds;
   if (body.setDiamonds !== undefined) {
-    nextDiamonds = clamp(body.setDiamonds, 0, MAX_GEMS);
+    requestedDiamonds = clamp(body.setDiamonds, 0, MAX_GEMS);
   } else if (body.diamondDelta !== undefined) {
     const dDelta = clamp(body.diamondDelta, -MAX_ADMIN_GEM_DELTA, MAX_ADMIN_GEM_DELTA);
-    nextDiamonds = clamp(curDiamonds + dDelta, 0, MAX_GEMS);
+    requestedDiamonds = clamp(curDiamonds + dDelta, 0, MAX_GEMS);
   } else if (body.setBonusGems !== undefined) {
-    explicitBonusGems = clamp(body.setBonusGems, 0, MAX_GEMS);
-    nextDiamonds = computeRoyalGems({ ...targetUser, bonus_gems: explicitBonusGems });
+    const explicitBonusGems = clamp(body.setBonusGems, 0, MAX_GEMS);
+    requestedDiamonds = computeRoyalGems({ ...targetUser, bonus_gems: explicitBonusGems });
   }
 
-  const coinDiff = nextCoins - curCoins;
-  const diamondDiff = nextDiamonds - curDiamonds;
-  const nextBonusGemsVal = explicitBonusGems !== null
-    ? explicitBonusGems
-    : Math.max(0, Number(targetUser.bonus_gems) + diamondDiff);
+  const coinDiff = requestedCoins - curCoins;
+  const diamondDiff = requestedDiamonds - curDiamonds;
   const reason = String(body.reason || "Admin Panel adjustment").slice(0, 140);
   const now = Date.now();
+  const txEventBase = String(body.idempotencyKey || `${now}_${adminAuth.uid}`).trim().slice(0, 110);
 
-  const stmts = [
-    env.DB.prepare("UPDATE users SET coins = ?, bonus_gems = ?, updated_at = ? WHERE user_id = ?")
-      .bind(nextCoins, nextBonusGemsVal, now, targetUid),
-    env.DB.prepare(
-      `INSERT INTO wallets (user_id, username, coins, diamonds, gems, royal_gems, status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET
-         coins = excluded.coins, diamonds = excluded.diamonds, gems = excluded.gems, royal_gems = excluded.royal_gems, updated_at = excluded.updated_at`
-    ).bind(targetUid, targetUser.username, nextCoins, nextDiamonds, nextDiamonds, nextDiamonds, targetUser.status, now),
-    env.DB.prepare("UPDATE leaderboard SET coins = ?, updated_at = ? WHERE user_id = ?")
-      .bind(nextCoins, now, targetUid),
-  ];
+  // CRITICAL: Positive Coin & Diamond sends must NEVER be credited directly to the wallet.
+  // Convert every positive increase into a PENDING claimable_rewards record with a CLAIM Inbox notification.
+  const pendingCoinCredit = coinDiff > 0 ? coinDiff : 0;
+  const pendingDiamondCredit = diamondDiff > 0 ? diamondDiff : 0;
+  const directCoinDebit = coinDiff < 0 ? coinDiff : 0;
+  const directDiamondDebit = diamondDiff < 0 ? diamondDiff : 0;
 
-  if (coinDiff !== 0) {
-    stmts.push(
+  if (directCoinDebit !== 0 || directDiamondDebit !== 0) {
+    const nextCoins = Math.max(0, curCoins + directCoinDebit);
+    const nextDiamonds = Math.max(0, curDiamonds + directDiamondDebit);
+    const nextBonusGemsVal = Math.max(0, Number(targetUser.bonus_gems) + directDiamondDebit);
+
+    const stmts = [
+      env.DB.prepare("UPDATE users SET coins = ?, bonus_gems = ?, updated_at = ? WHERE user_id = ?")
+        .bind(nextCoins, nextBonusGemsVal, now, targetUid),
       env.DB.prepare(
-        `INSERT INTO transactions (id, user_id, amount, currency, kind, description, reference_id, created_at)
-         VALUES (?, ?, ?, 'COINS', 'ADMIN_ADJUST', ?, ?, ?)`
-      ).bind(randomId("admtx"), targetUid, clamp(coinDiff, -1_000_000, 1_000_000), reason, adminAuth.uid, now)
+        `INSERT INTO wallets (user_id, username, coins, diamonds, gems, royal_gems, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           coins = excluded.coins, diamonds = excluded.diamonds, gems = excluded.gems, royal_gems = excluded.royal_gems, updated_at = excluded.updated_at`
+      ).bind(targetUid, targetUser.username, nextCoins, nextDiamonds, nextDiamonds, nextDiamonds, targetUser.status, now),
+      env.DB.prepare("UPDATE leaderboard SET coins = ?, updated_at = ? WHERE user_id = ?")
+        .bind(nextCoins, now, targetUid),
+    ];
+
+    if (directCoinDebit !== 0) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO transactions (id, user_id, amount, currency, kind, description, reference_id, created_at)
+           VALUES (?, ?, ?, 'COINS', 'ADMIN_ADJUST', ?, ?, ?)`
+        ).bind(randomId("admtx"), targetUid, clamp(directCoinDebit, -1_000_000, 1_000_000), reason, adminAuth.uid, now)
+      );
+    }
+    if (directDiamondDebit !== 0) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO transactions (id, user_id, amount, currency, kind, description, reference_id, created_at)
+           VALUES (?, ?, ?, 'DIAMONDS', 'ADMIN_ADJUST', ?, ?, ?)`
+        ).bind(randomId("admtx"), targetUid, clamp(directDiamondDebit, -1_000_000, 1_000_000), reason, adminAuth.uid, now)
+      );
+    }
+
+    await env.DB.batch(stmts);
+    await writeAdminAuditLog(
+      env.DB,
+      adminAuth,
+      "WALLET_ADJUST",
+      targetUid,
+      targetUser.username,
+      `coinsDelta=${directCoinDebit}, diamondDelta=${directDiamondDebit}; ${reason}`
     );
-  }
-  if (diamondDiff !== 0) {
-    stmts.push(
-      env.DB.prepare(
-        `INSERT INTO transactions (id, user_id, amount, currency, kind, description, reference_id, created_at)
-         VALUES (?, ?, ?, 'DIAMONDS', 'ADMIN_ADJUST', ?, ?, ?)`
-      ).bind(randomId("admtx"), targetUid, clamp(diamondDiff, -1_000_000, 1_000_000), reason, adminAuth.uid, now)
-    );
+
+    if (directCoinDebit !== 0) {
+      const amtFmt = Math.abs(directCoinDebit).toLocaleString("en-US");
+      await emitEventNotification(env, {
+        userId: targetUid,
+        eventId: `adm_wallet_coin_${txEventBase}_${directCoinDebit}`,
+        title: "Wallet Balance Adjusted",
+        description: `${amtFmt} Coins were deducted from your LUDO HERO wallet.`,
+        category: "WALLET_DEBIT",
+        tabGroup: "WALLET",
+        ctaText: "Open Wallet",
+        deepLinkTarget: "WALLET",
+        rewardInfo: `-${amtFmt} Coins`,
+        priority: "HIGH",
+      });
+    }
+    if (directDiamondDebit !== 0) {
+      const amtFmt = Math.abs(directDiamondDebit).toLocaleString("en-US");
+      await emitEventNotification(env, {
+        userId: targetUid,
+        eventId: `adm_wallet_diamond_${txEventBase}_${directDiamondDebit}`,
+        title: "Wallet Balance Adjusted",
+        description: `${amtFmt} Diamonds were deducted from your LUDO HERO wallet.`,
+        category: "WALLET_DEBIT",
+        tabGroup: "WALLET",
+        ctaText: "Open Wallet",
+        deepLinkTarget: "WALLET",
+        rewardInfo: `-${amtFmt} Diamonds`,
+        priority: "HIGH",
+      });
+    }
   }
 
-  await env.DB.batch(stmts);
-  await writeAdminAuditLog(
-    env.DB,
-    adminAuth,
-    "WALLET_ADJUST",
-    targetUid,
-    targetUser.username,
-    `coinsDelta=${coinDiff}, diamondDelta=${diamondDiff}; ${reason}`
-  );
+  const pendingRewards = [];
+  const baseIdem = body.idempotencyKey ? String(body.idempotencyKey).trim().slice(0, 110) : "";
+  if (pendingCoinCredit > 0) {
+    const res = await createPendingClaimableReward(env, {
+      adminAuth,
+      targetUser,
+      rewardType: "COIN",
+      amount: pendingCoinCredit,
+      idempotencyKey: baseIdem ? `${baseIdem}_COIN` : "",
+      expiresAt: 0,
+      now,
+    });
+    pendingRewards.push(res.reward);
+  }
+  if (pendingDiamondCredit > 0) {
+    const res = await createPendingClaimableReward(env, {
+      adminAuth,
+      targetUser,
+      rewardType: "DIAMOND",
+      amount: pendingDiamondCredit,
+      idempotencyKey: baseIdem ? `${baseIdem}_DIAMOND` : "",
+      expiresAt: 0,
+      now,
+    });
+    pendingRewards.push(res.reward);
+  }
 
   const freshUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(targetUid).first();
   const freshWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(targetUid).first();
-  const txEventBase = String(body.idempotencyKey || `${now}_${adminAuth.uid}`);
-  if (coinDiff !== 0 || diamondDiff !== 0) {
-    const isCredit = coinDiff > 0 || diamondDiff > 0;
-    if (coinDiff !== 0) {
-      const coinAmtStr = `${coinDiff > 0 ? "+" : ""}${coinDiff.toLocaleString()}`;
-      const rewardText = `${coinDiff > 0 ? "+" : ""}${coinDiff.toLocaleString()} Coins`;
-      await emitEventNotification(env, {
-        userId: targetUid,
-        eventId: `adm_wallet_coin_${txEventBase}_${coinDiff}`,
-        title: "🎉 Congratulations!",
-        description: `You received ${coinAmtStr} Coins from LUDO HERO!`,
-        category: coinDiff > 0 ? "WALLET_CREDIT" : "WALLET_DEBIT",
-        tabGroup: "WALLET",
-        ctaText: "Open Wallet",
-        deepLinkTarget: "WALLET",
-        rewardInfo: rewardText,
-        priority: "HIGH",
-      });
-    }
-    if (diamondDiff !== 0) {
-      const diamondAmtStr = `${diamondDiff > 0 ? "+" : ""}${diamondDiff.toLocaleString()}`;
-      const rewardText = `${diamondDiff > 0 ? "+" : ""}${diamondDiff.toLocaleString()} Diamonds`;
-      await emitEventNotification(env, {
-        userId: targetUid,
-        eventId: `adm_wallet_diamond_${txEventBase}_${diamondDiff}`,
-        title: "🎉 Congratulations!",
-        description: `You received ${diamondAmtStr} Diamonds from LUDO HERO!`,
-        category: diamondDiff > 0 ? "WALLET_CREDIT" : "WALLET_DEBIT",
-        tabGroup: "WALLET",
-        ctaText: "Open Wallet",
-        deepLinkTarget: "WALLET",
-        rewardInfo: rewardText,
-        priority: "HIGH",
-      });
-    }
-  }
   return jsonResponse(
     {
       updated: true,
+      pendingClaimRequired: pendingRewards.length > 0,
+      pendingRewards,
       user: serializeUser(freshUser, freshWallet),
       wallet: serializeWallet(freshWallet, freshUser),
     },
@@ -5833,17 +5869,101 @@ function buildRewardNotificationCopy(rewardType, amount) {
   const formatted = Number(amount).toLocaleString("en-US");
   if (rewardType === "DIAMOND") {
     return {
-      title: "Congratulations!",
-      description: `You've received ${formatted} Diamonds from LUDO HERO!`,
-      rewardInfo: `💎 +${formatted} Diamonds`,
+      title: "🎉 Congratulations!",
+      description: `You received +${formatted} Diamonds from LUDO HERO!`,
+      rewardInfo: `+${formatted} Diamonds`,
       ctaText: "CLAIM",
     };
   }
   return {
-    title: "Congratulations!",
-    description: `You've received ${formatted} Coins from LUDO HERO!`,
-    rewardInfo: `🪙 +${formatted} Coins`,
+    title: "🎉 Congratulations!",
+    description: `You received +${formatted} Coins from LUDO HERO!`,
+    rewardInfo: `+${formatted} Coins`,
     ctaText: "CLAIM",
+  };
+}
+
+async function createPendingClaimableReward(env, {
+  adminAuth,
+  targetUser,
+  rewardType,
+  amount,
+  idempotencyKey = "",
+  expiresAt = 0,
+  now = Date.now(),
+}) {
+  const targetUid = targetUser.user_id;
+  const cleanIdem = String(idempotencyKey || "").trim().slice(0, 128);
+
+  // Check idempotency key so accidental double-clicks never create duplicate pending rewards
+  if (cleanIdem) {
+    const existing = await env.DB.prepare(
+      "SELECT * FROM claimable_rewards WHERE created_by = ? AND idempotency_key = ?"
+    )
+      .bind(adminAuth.uid, cleanIdem)
+      .first();
+    if (existing) {
+      return {
+        created: false,
+        duplicate: true,
+        reward: serializeClaimableReward(existing, now),
+        notification: { ok: true, duplicate: true, messageId: existing.inbox_message_id || "" },
+      };
+    }
+  }
+
+  const rewardId = randomId("rwd");
+  const userName = String(targetUser.username || "Player").slice(0, 80);
+
+  // Store strictly as PENDING — NEVER credit wallet here!
+  await env.DB.prepare(
+    `INSERT INTO claimable_rewards (
+      reward_id, user_id, user_name, reward_type, amount, status,
+      created_at, claimed_at, expires_at, transaction_reference,
+      created_by, inbox_message_id, idempotency_key
+    ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, 0, ?, '', ?, '', ?)`
+  )
+    .bind(rewardId, targetUid, userName, rewardType, amount, now, expiresAt, adminAuth.uid, cleanIdem)
+    .run();
+
+  await writeAdminAuditLog(
+    env.DB,
+    adminAuth,
+    "REWARD_SENT",
+    targetUid,
+    userName,
+    `rewardId=${rewardId}, type=${rewardType}, amount=${amount}, status=PENDING`
+  );
+
+  // Automatically create In-App Inbox message + dispatch FCM HTTP v1 push using rewardId for deduplication
+  const copy = buildRewardNotificationCopy(rewardType, amount);
+  const notifRes = await emitEventNotification(env, {
+    userId: targetUid,
+    eventId: rewardId,
+    title: copy.title,
+    description: copy.description,
+    category: "WALLET_CREDIT",
+    tabGroup: "WALLET",
+    ctaText: copy.ctaText,
+    actionText: copy.ctaText,
+    deepLinkTarget: "INBOX",
+    rewardInfo: copy.rewardInfo,
+    priority: "HIGH",
+    expiresAtEpochMs: expiresAt,
+  });
+
+  if (notifRes?.messageId) {
+    await env.DB.prepare("UPDATE claimable_rewards SET inbox_message_id = ? WHERE reward_id = ?")
+      .bind(notifRes.messageId, rewardId)
+      .run();
+  }
+
+  const saved = await env.DB.prepare("SELECT * FROM claimable_rewards WHERE reward_id = ?").bind(rewardId).first();
+  return {
+    created: true,
+    duplicate: false,
+    reward: serializeClaimableReward(saved, now),
+    notification: notifRes,
   };
 }
 
@@ -5871,31 +5991,7 @@ async function handleAdminSendReward(request, env) {
   const targetUser = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(targetUid).first();
   if (!targetUser) throw new HttpError(404, "Target user not found");
 
-  const idempotencyKey = String(body.idempotencyKey || "").trim().slice(0, 128);
   const now = Date.now();
-
-  // Check idempotency key so accidental double-clicks never create duplicate pending rewards
-  if (idempotencyKey) {
-    const existing = await env.DB.prepare(
-      "SELECT * FROM claimable_rewards WHERE created_by = ? AND idempotency_key = ?"
-    )
-      .bind(adminAuth.uid, idempotencyKey)
-      .first();
-    if (existing) {
-      return jsonResponse(
-        {
-          created: false,
-          duplicate: true,
-          reward: serializeClaimableReward(existing, now),
-          notification: { ok: true, duplicate: true, messageId: existing.inbox_message_id || "" },
-        },
-        200,
-        request,
-        env
-      );
-    }
-  }
-
   let expiresAt = 0;
   if (body.expiresAt !== undefined && Number(body.expiresAt) > 0) {
     const exp = Number(body.expiresAt);
@@ -5906,58 +6002,35 @@ async function handleAdminSendReward(request, env) {
     expiresAt = now + days * 24 * 60 * 60 * 1000;
   }
 
-  const rewardId = randomId("rwd");
-  const userName = String(targetUser.username || "Player").slice(0, 80);
-
-  // Store strictly as PENDING — NEVER credit wallet here!
-  await env.DB.prepare(
-    `INSERT INTO claimable_rewards (
-      reward_id, user_id, user_name, reward_type, amount, status,
-      created_at, claimed_at, expires_at, transaction_reference,
-      created_by, inbox_message_id, idempotency_key
-    ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, 0, ?, '', ?, '', ?)`
-  )
-    .bind(rewardId, targetUid, userName, rewardType, rawAmount, now, expiresAt, adminAuth.uid, idempotencyKey)
-    .run();
-
-  await writeAdminAuditLog(
-    env.DB,
+  const result = await createPendingClaimableReward(env, {
     adminAuth,
-    "REWARD_SENT",
-    targetUid,
-    userName,
-    `rewardId=${rewardId}, type=${rewardType}, amount=${rawAmount}, status=PENDING`
-  );
-
-  // Automatically create In-App Inbox message + dispatch FCM HTTP v1 push using rewardId for deduplication
-  const copy = buildRewardNotificationCopy(rewardType, rawAmount);
-  const notifRes = await emitEventNotification(env, {
-    userId: targetUid,
-    eventId: rewardId,
-    title: copy.title,
-    description: copy.description,
-    category: "WALLET_CREDIT",
-    tabGroup: "WALLET",
-    ctaText: copy.ctaText,
-    actionText: copy.ctaText,
-    deepLinkTarget: "INBOX",
-    rewardInfo: copy.rewardInfo,
-    priority: "HIGH",
-    expiresAtEpochMs: expiresAt,
+    targetUser,
+    rewardType,
+    amount: rawAmount,
+    idempotencyKey: body.idempotencyKey || "",
+    expiresAt,
+    now,
   });
 
-  if (notifRes?.messageId) {
-    await env.DB.prepare("UPDATE claimable_rewards SET inbox_message_id = ? WHERE reward_id = ?")
-      .bind(notifRes.messageId, rewardId)
-      .run();
+  if (result.duplicate) {
+    return jsonResponse(
+      {
+        created: false,
+        duplicate: true,
+        reward: result.reward,
+        notification: result.notification,
+      },
+      200,
+      request,
+      env
+    );
   }
 
-  const saved = await env.DB.prepare("SELECT * FROM claimable_rewards WHERE reward_id = ?").bind(rewardId).first();
   return jsonResponse(
     {
       created: true,
-      reward: serializeClaimableReward(saved, now),
-      notification: notifRes,
+      reward: result.reward,
+      notification: result.notification,
     },
     201,
     request,
