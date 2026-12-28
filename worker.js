@@ -5870,14 +5870,14 @@ function buildRewardNotificationCopy(rewardType, amount) {
   if (rewardType === "DIAMOND") {
     return {
       title: "🎉 Congratulations!",
-      description: `You received +${formatted} Diamonds from LUDO HERO!`,
+      description: `You've received ${formatted} Diamonds from LUDO HERO!`,
       rewardInfo: `+${formatted} Diamonds`,
       ctaText: "CLAIM",
     };
   }
   return {
     title: "🎉 Congratulations!",
-    description: `You received +${formatted} Coins from LUDO HERO!`,
+    description: `You've received ${formatted} Coins from LUDO HERO!`,
     rewardInfo: `+${formatted} Coins`,
     ctaText: "CLAIM",
   };
