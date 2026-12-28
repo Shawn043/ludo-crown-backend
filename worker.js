@@ -5681,22 +5681,39 @@ async function handleAdminAdjustWallet(request, env, targetUid) {
   const freshWallet = await env.DB.prepare("SELECT * FROM wallets WHERE user_id = ?").bind(targetUid).first();
   const txEventBase = String(body.idempotencyKey || `${now}_${adminAuth.uid}`);
   if (coinDiff !== 0 || diamondDiff !== 0) {
-    const parts = [];
-    if (coinDiff !== 0) parts.push(`${coinDiff > 0 ? "+" : ""}${coinDiff.toLocaleString()} Coins`);
-    if (diamondDiff !== 0) parts.push(`${diamondDiff > 0 ? "+" : ""}${diamondDiff.toLocaleString()} Diamonds`);
     const isCredit = coinDiff > 0 || diamondDiff > 0;
-    await emitEventNotification(env, {
-      userId: targetUid,
-      eventId: `adm_wallet_${txEventBase}_${coinDiff}_${diamondDiff}`,
-      title: isCredit ? "Wallet Balance Updated!" : "Wallet Adjustment Notice",
-      description: `Admin updated your balance: ${parts.join(" & ")}.${reason ? ` Note: ${reason}` : ""}`,
-      category: isCredit ? "WALLET_CREDIT" : "WALLET_DEBIT",
-      tabGroup: "WALLET",
-      ctaText: "Open Wallet",
-      deepLinkTarget: "WALLET",
-      rewardInfo: parts.join(" • "),
-      priority: "HIGH",
-    });
+    if (coinDiff !== 0) {
+      const coinAmtStr = `${coinDiff > 0 ? "+" : ""}${coinDiff.toLocaleString()}`;
+      const rewardText = `${coinDiff > 0 ? "+" : ""}${coinDiff.toLocaleString()} Coins`;
+      await emitEventNotification(env, {
+        userId: targetUid,
+        eventId: `adm_wallet_coin_${txEventBase}_${coinDiff}`,
+        title: "🎉 Congratulations!",
+        description: `You received ${coinAmtStr} Coins from LUDO HERO!`,
+        category: coinDiff > 0 ? "WALLET_CREDIT" : "WALLET_DEBIT",
+        tabGroup: "WALLET",
+        ctaText: "Open Wallet",
+        deepLinkTarget: "WALLET",
+        rewardInfo: rewardText,
+        priority: "HIGH",
+      });
+    }
+    if (diamondDiff !== 0) {
+      const diamondAmtStr = `${diamondDiff > 0 ? "+" : ""}${diamondDiff.toLocaleString()}`;
+      const rewardText = `${diamondDiff > 0 ? "+" : ""}${diamondDiff.toLocaleString()} Diamonds`;
+      await emitEventNotification(env, {
+        userId: targetUid,
+        eventId: `adm_wallet_diamond_${txEventBase}_${diamondDiff}`,
+        title: "🎉 Congratulations!",
+        description: `You received ${diamondAmtStr} Diamonds from LUDO HERO!`,
+        category: diamondDiff > 0 ? "WALLET_CREDIT" : "WALLET_DEBIT",
+        tabGroup: "WALLET",
+        ctaText: "Open Wallet",
+        deepLinkTarget: "WALLET",
+        rewardInfo: rewardText,
+        priority: "HIGH",
+      });
+    }
   }
   return jsonResponse(
     {
