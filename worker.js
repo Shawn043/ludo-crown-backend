@@ -4474,6 +4474,7 @@ const FCM_OAUTH_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
 const FCM_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const MAX_NOTIF_DATA_URI_LEN = 160_000;
 const fcmTokenCache = new Map();
+const fcmTokenInFlight = new Map();
 const tokenRegisterRateMap = new Map();
 const notificationSchemaReadyDbs = new WeakSet();
 const claimableRewardsSchemaReadyDbs = new WeakSet();
@@ -4518,8 +4519,26 @@ function sanitizeHttpsPushImageUrl(raw) {
   return clean.startsWith("https://") ? clean : "";
 }
 
+function normalizeCampaignCategory(raw) {
+  const c = String(raw || "").trim().toUpperCase();
+  if (!c) return "NEW_GAME_UPDATES";
+  if (["EVENT", "EVENTS", "EVENT_ANNOUNCEMENT", "EVENT_NOTIFICATION", "NEW_EVENT"].includes(c)) {
+    return "NEW_EVENTS";
+  }
+  if (["TOURNAMENT", "TOURNAMENTS", "TOURNAMENT_UPDATE", "TOURNAMENT_NOTIFICATION"].includes(c)) {
+    return "TOURNAMENT_ANNOUNCEMENTS";
+  }
+  if (["SYSTEM_UPDATE", "IMPORTANT_UPDATE", "IMPORTANT_SYSTEM_UPDATE", "SYSTEM", "MAINTENANCE", "MAINTENANCE_ALERT"].includes(c)) {
+    return "MAINTENANCE_ALERTS";
+  }
+  if (["ANNOUNCEMENT", "ANNOUNCEMENTS", "GENERAL", "GENERAL_ANNOUNCEMENT", "CUSTOM", "CUSTOM_TEXT", "CUSTOM_MESSAGE", "UPDATE", "UPDATES"].includes(c)) {
+    return "NEW_GAME_UPDATES";
+  }
+  return c;
+}
+
 function resolveTabGroupForCategory(category) {
-  const c = String(category || "").trim().toUpperCase();
+  const c = normalizeCampaignCategory(category);
   if (["PROMOTIONAL_OFFERS", "FESTIVAL_OFFERS", "COIN_DIAMOND_OFFERS", "VIP_MEMBERSHIP_OFFERS"].includes(c)) return "PROMOTIONS";
   if (["DAILY_BONUS", "SPECIAL_REWARDS", "DAILY_LOGIN_REWARDS"].includes(c)) return "REWARDS";
   if (["WALLET_CREDIT", "WALLET_DEBIT"].includes(c)) return "WALLET";
@@ -4536,7 +4555,7 @@ function normalizeInboxTabFilter(rawTab) {
 }
 
 function resolveChannelIdForCategory(category) {
-  const c = String(category || "").trim().toUpperCase();
+  const c = normalizeCampaignCategory(category);
   if (["WALLET_CREDIT", "WALLET_DEBIT"].includes(c)) return "ludo_crown_wallet";
   if (["DAILY_BONUS", "SPECIAL_REWARDS", "DAILY_LOGIN_REWARDS"].includes(c)) return "ludo_hero_rewards";
   if (["IMPORTANT_ACCOUNT", "SECURITY_ALERT", "ACCOUNT_STATUS", "MAINTENANCE_ALERTS"].includes(c)) return "ludo_crown_account";
@@ -4547,7 +4566,7 @@ function resolveChannelIdForCategory(category) {
 }
 
 function isCategoryOptedIn(category, prefsRow) {
-  const c = String(category || "").trim().toUpperCase();
+  const c = normalizeCampaignCategory(category);
   if (NON_SUPPRESSIBLE_CATEGORIES.has(c)) return true;
   if (!prefsRow) return true;
   const flag = (k) => (prefsRow[k] === undefined || prefsRow[k] === null ? 1 : Number(prefsRow[k]));
@@ -4685,45 +4704,63 @@ async function getFcmAccessToken(env, { forceRefresh = false } = {}) {
     return { accessToken: cached.accessToken, projectId: sa.projectId };
   }
 
-  const fetchImpl = typeof env.__FCM_FETCH__ === "function" ? env.__FCM_FETCH__ : fetch;
-  const iat = Math.floor(nowMs / 1000);
-  const exp = iat + 3600;
-  const header = { alg: "RS256", typ: "JWT" };
-  const claim = {
-    iss: sa.clientEmail,
-    scope: FCM_OAUTH_SCOPE,
-    aud: FCM_TOKEN_URL,
-    iat,
-    exp,
-  };
-  const signingInput = `${base64UrlEncodeJson(header)}.${base64UrlEncodeJson(claim)}`;
-  const key = await importFcmPrivateKey(sa.privateKey);
-  const sig = new Uint8Array(
-    await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, textEncoder.encode(signingInput))
-  );
-  const assertion = `${signingInput}.${base64UrlEncodeBytes(sig)}`;
-
-  const formBody = new URLSearchParams({
-    grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-    assertion,
-  }).toString();
-
-  const resp = await fetchImpl(FCM_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: formBody,
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || !data.access_token) {
-    const errMsg = data.error_description || data.error || `OAuth2 HTTP ${resp.status}`;
-    throw new Error(`FCM OAuth2 token error: ${errMsg}`);
+  if (!forceRefresh) {
+    const inFlight = fcmTokenInFlight.get(cacheKey);
+    if (inFlight) return inFlight;
   }
-  const expiresInSec = Number(data.expires_in || 3500);
-  fcmTokenCache.set(cacheKey, {
-    accessToken: data.access_token,
-    expiresAtMs: nowMs + Math.max(60, expiresInSec) * 1000,
-  });
-  return { accessToken: data.access_token, projectId: sa.projectId };
+
+  const refreshPromise = (async () => {
+    const fetchImpl = typeof env.__FCM_FETCH__ === "function" ? env.__FCM_FETCH__ : fetch;
+    const iat = Math.floor(nowMs / 1000);
+    const exp = iat + 3600;
+    const header = { alg: "RS256", typ: "JWT" };
+    const claim = {
+      iss: sa.clientEmail,
+      scope: FCM_OAUTH_SCOPE,
+      aud: FCM_TOKEN_URL,
+      iat,
+      exp,
+    };
+    const signingInput = `${base64UrlEncodeJson(header)}.${base64UrlEncodeJson(claim)}`;
+    const key = await importFcmPrivateKey(sa.privateKey);
+    const sig = new Uint8Array(
+      await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, textEncoder.encode(signingInput))
+    );
+    const assertion = `${signingInput}.${base64UrlEncodeBytes(sig)}`;
+
+    const formBody = new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }).toString();
+
+    const resp = await fetchImpl(FCM_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: formBody,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.access_token) {
+      const errMsg = data.error_description || data.error || `OAuth2 HTTP ${resp.status}`;
+      throw new Error(`FCM OAuth2 token error: ${errMsg}`);
+    }
+    const expiresInSec = Number(data.expires_in || 3500);
+    fcmTokenCache.set(cacheKey, {
+      accessToken: data.access_token,
+      expiresAtMs: Date.now() + Math.max(60, expiresInSec) * 1000,
+    });
+    return { accessToken: data.access_token, projectId: sa.projectId };
+  })();
+
+  if (!forceRefresh) {
+    fcmTokenInFlight.set(cacheKey, refreshPromise);
+  }
+  try {
+    return await refreshPromise;
+  } finally {
+    if (fcmTokenInFlight.get(cacheKey) === refreshPromise) {
+      fcmTokenInFlight.delete(cacheKey);
+    }
+  }
 }
 
 function classifyBackendError(err, httpStatus = 0) {
@@ -5014,6 +5051,7 @@ async function handleAdminDiagnostics(request, env) {
 
 function clearFcmTokenCache() {
   fcmTokenCache.clear();
+  fcmTokenInFlight.clear();
   firestoreTokenCache.clear();
 }
 
@@ -5062,6 +5100,7 @@ async function sendFcmV1Message(env, payload) {
     actionText: String(payload.actionText || payload.ctaText || "").slice(0, 40),
     bannerImageUrl: imageUrl,
     roomCode: String(payload.roomCode || "").slice(0, 24),
+    sentAtEpochMs: String(payload.sentAtEpochMs || Date.now()),
   };
 
   const isPrivateChannel =
@@ -6831,12 +6870,16 @@ function normalizeTargetMode(raw) {
 }
 
 function serializeCampaign(row) {
+  const targetedCount = Number(row.targeted_count || 0);
+  const queuedCount = Number(row.queued_count || 0);
+  const fcmAcceptedCount = Number(row.fcm_accepted_count || 0);
+  const pushFailedCount = Number(row.push_failed_count || 0);
   return {
     id: row.campaign_id,
     campaignId: row.campaign_id,
     campaignName: row.campaign_name || row.title || "",
     createdByUid: row.created_by_uid || "",
-    senderName: row.sender_name || "Ludo Crown",
+    senderName: row.sender_name || "Ludo Hero",
     title: row.title || "",
     description: row.description || "",
     category: row.category || "NEW_GAME_UPDATES",
@@ -6847,7 +6890,7 @@ function serializeCampaign(row) {
     deepLinkTarget: row.deep_link_target || "INBOX",
     offerLabel: row.offer_label || "",
     rewardInfo: row.reward_info || "",
-    priority: row.priority || "NORMAL",
+    priority: row.priority || "HIGH",
     targetMode: normalizeTargetMode(row.target_mode),
     targetUserIds: (() => {
       try {
@@ -6869,13 +6912,17 @@ function serializeCampaign(row) {
     expiresAtEpochMs: Number(row.expires_at_epoch_ms || 0),
     eventEndsAtEpochMs: Number(row.event_ends_at_epoch_ms || 0),
     timezoneId: row.timezone_id || "UTC",
-    targetedCount: Number(row.targeted_count || 0),
-    queuedCount: Number(row.queued_count || 0),
-    fcmAcceptedCount: Number(row.fcm_accepted_count || 0),
+    targetedCount,
+    totalTargetedUsers: targetedCount,
+    queuedCount,
+    pendingNotifications: queuedCount,
+    fcmAcceptedCount,
+    successfullySent: fcmAcceptedCount,
     deliveredCount: Number(row.delivered_count || 0),
     inboxCreatedCount: Number(row.inbox_created_count || 0),
     readCount: Number(row.read_count || 0),
-    pushFailedCount: Number(row.push_failed_count || 0),
+    pushFailedCount,
+    failedDeliveries: pushFailedCount,
     invalidTokenCount: Number(row.invalid_token_count || 0),
     clickThroughCount: Number(row.click_through_count || 0),
     ctaClickCount: Number(row.cta_click_count || 0),
@@ -6904,24 +6951,36 @@ async function resolveTargetUsers(db, campaignSpec, now = Date.now()) {
 
   let users = [];
   if ((targetMode === "SPECIFIC_USER" || targetMode === "MULTI_USERS") && targetUserIds.length > 0) {
-    const cleanIds = targetUserIds.slice(0, 200);
-    const placeholders = cleanIds.map(() => "?").join(",");
-    const res = await db
-      .prepare(
-        `SELECT user_id, coins, bonus_gems, wins, games_played, created_at, last_seen_at, banned, status
-         FROM users WHERE user_id IN (${placeholders}) AND banned = 0`
-      )
-      .bind(...cleanIds)
-      .all();
-    users = res.results || [];
+    const chunkSize = 100;
+    for (let i = 0; i < targetUserIds.length; i += chunkSize) {
+      const chunk = targetUserIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const res = await db
+        .prepare(
+          `SELECT user_id, coins, bonus_gems, wins, games_played, created_at, last_seen_at, banned, status
+           FROM users WHERE user_id IN (${placeholders}) AND banned = 0`
+        )
+        .bind(...chunk)
+        .all();
+      users.push(...(res.results || []));
+    }
   } else {
-    const res = await db
-      .prepare(
-        `SELECT user_id, coins, bonus_gems, wins, games_played, created_at, last_seen_at, banned, status
-         FROM users WHERE banned = 0 ORDER BY created_at ASC LIMIT 500`
-      )
-      .all();
-    users = res.results || [];
+    const pageSize = 500;
+    const maxUsers = 50_000;
+    let offset = 0;
+    while (offset < maxUsers) {
+      const res = await db
+        .prepare(
+          `SELECT user_id, coins, bonus_gems, wins, games_played, created_at, last_seen_at, banned, status
+           FROM users WHERE banned = 0 ORDER BY user_id ASC LIMIT ? OFFSET ?`
+        )
+        .bind(pageSize, offset)
+        .all();
+      const page = res.results || [];
+      users.push(...page);
+      if (page.length < pageSize) break;
+      offset += pageSize;
+    }
   }
 
   const dayMs = 86_400_000;
@@ -6932,7 +6991,7 @@ async function resolveTargetUsers(db, campaignSpec, now = Date.now()) {
     campaignSpec.exclude_opted_out !== undefined
       ? Number(campaignSpec.exclude_opted_out) !== 0
       : campaignSpec.excludeOptedOut !== false;
-  const category = String(campaignSpec.category || "NEW_GAME_UPDATES").toUpperCase();
+  const category = normalizeCampaignCategory(campaignSpec.category || "NEW_GAME_UPDATES");
 
   const prefsMap = new Map();
   if (excludeOptedOut && !NON_SUPPRESSIBLE_CATEGORIES.has(category)) {
@@ -6992,22 +7051,64 @@ async function markCampaignExpired(db, campaignId, now) {
   }
 }
 
-async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM_BATCH_SIZE } = {}) {
+async function runWithConcurrency(items, concurrency, fn) {
+  const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+  let index = 0;
+  const workers = Array.from({ length: limit }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await fn(current);
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM_BATCH_SIZE, concurrency = 5 } = {}) {
   await ensureNotificationSchema(db);
   const campaign = await db.prepare("SELECT * FROM notification_campaigns WHERE campaign_id = ?").bind(campaignId).first();
   if (!campaign) throw new HttpError(404, "Campaign not found");
   if (campaign.status === "CANCELLED" || campaign.status === "EXPIRED") {
-    return { targetedCount: 0, inboxCreatedCount: 0, fcmAcceptedCount: 0, status: campaign.status };
+    return {
+      targetedCount: Number(campaign.targeted_count || 0),
+      totalTargetedUsers: Number(campaign.targeted_count || 0),
+      inboxCreatedCount: Number(campaign.inbox_created_count || 0),
+      fcmAcceptedCount: Number(campaign.fcm_accepted_count || 0),
+      successfullySent: Number(campaign.fcm_accepted_count || 0),
+      pushFailedCount: Number(campaign.push_failed_count || 0),
+      failedDeliveries: Number(campaign.push_failed_count || 0),
+      invalidTokenCount: Number(campaign.invalid_token_count || 0),
+      remainingQueued: 0,
+      pendingNotifications: 0,
+      fcmConfigured: Boolean(env && parseFcmServiceAccount(env)),
+      lastErrorSummary: String(campaign.last_error_summary || ""),
+      status: campaign.status,
+    };
   }
 
   const now = Date.now();
   const expiryMs = Number(campaign.end_at_epoch_ms || 0) || Number(campaign.expires_at_epoch_ms || 0);
   if (expiryMs > 0 && now >= expiryMs) {
     await markCampaignExpired(db, campaignId, now);
-    return { targetedCount: 0, inboxCreatedCount: 0, fcmAcceptedCount: 0, status: "EXPIRED" };
+    return {
+      targetedCount: 0,
+      totalTargetedUsers: 0,
+      inboxCreatedCount: 0,
+      fcmAcceptedCount: 0,
+      successfullySent: 0,
+      pushFailedCount: 0,
+      failedDeliveries: 0,
+      invalidTokenCount: 0,
+      remainingQueued: 0,
+      pendingNotifications: 0,
+      fcmConfigured: Boolean(env && parseFcmServiceAccount(env)),
+      lastErrorSummary: "Campaign expired before dispatch",
+      status: "EXPIRED",
+    };
   }
 
-  const allTargets = await resolveTargetUsers(db, campaign, now);
+  const canonicalCategory = normalizeCampaignCategory(campaign.category);
+  const normalizedCampaign = { ...campaign, category: canonicalCategory };
+  const allTargets = await resolveTargetUsers(db, normalizedCampaign, now);
   const totalTargeted = allTargets.length;
 
   // Deterministic period index for recurring campaigns to prevent duplicate sends in the same period
@@ -7020,11 +7121,41 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
         ? String(Math.floor(Math.max(0, now - anchor) / (7 * 86_400_000)))
         : "0";
 
-  // Check already-engaged users for this campaign/period so resumable batches never duplicate
-  const cursor = schedType === "IMMEDIATE" || schedType === "ONCE" ? Math.max(0, Number(campaign.batch_cursor || 0)) : 0;
-  const effectiveTargets = allTargets.slice(cursor, cursor + Math.max(1, batchSize));
-  const remainingAfterBatch = Math.max(0, totalTargeted - (cursor + effectiveTargets.length));
   const fcmConfigured = Boolean(env && parseFcmServiceAccount(env));
+  const targetPriority = String(campaign.priority || "HIGH").toUpperCase();
+  const channelId = resolveChannelIdForCategory(canonicalCategory);
+  const tabGroup = normalizeInboxTabFilter(campaign.tab_group || resolveTabGroupForCategory(canonicalCategory));
+
+  // Determine which users still need processing using durable DB records (never fragile offset slicing!).
+  const completedUserIds = new Set();
+  if (periodIdx === "0") {
+    const doneRows = await db
+      .prepare(
+        fcmConfigured
+          ? `SELECT user_id FROM campaign_engagements
+             WHERE campaign_id = ? AND (push_attempted = 1 OR fcm_accepted = 1)`
+          : `SELECT user_id FROM campaign_engagements
+             WHERE campaign_id = ? AND inbox_created = 1`
+      )
+      .bind(campaignId)
+      .all();
+    for (const r of doneRows.results || []) completedUserIds.add(r.user_id);
+  } else {
+    const prefix = `camp_${campaignId}_p${periodIdx}_%`;
+    const doneRows = await db
+      .prepare(
+        fcmConfigured
+          ? `SELECT user_id FROM inbox_messages WHERE message_id LIKE ? AND push_attempted = 1`
+          : `SELECT user_id FROM inbox_messages WHERE message_id LIKE ?`
+      )
+      .bind(prefix)
+      .all();
+    for (const r of doneRows.results || []) completedUserIds.add(r.user_id);
+  }
+
+  const pendingTargets = allTargets.filter((u) => !completedUserIds.has(u.user_id));
+  const effectiveTargets = pendingTargets.slice(0, Math.max(1, batchSize));
+  const remainingAfterBatch = Math.max(0, pendingTargets.length - effectiveTargets.length);
 
   let inboxCreated = 0;
   let fcmAccepted = 0;
@@ -7032,7 +7163,7 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
   let invalidTokens = 0;
   let lastError = "";
 
-  for (const u of effectiveTargets) {
+  await runWithConcurrency(effectiveTargets, concurrency, async (u) => {
     const msgId =
       periodIdx === "0"
         ? `camp_${campaignId}_${u.user_id}`
@@ -7054,15 +7185,15 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
         campaign.sender_name || "Ludo Hero",
         campaign.title,
         campaign.description,
-        campaign.category,
-        normalizeInboxTabFilter(campaign.tab_group || resolveTabGroupForCategory(campaign.category)),
+        canonicalCategory,
+        tabGroup,
         campaign.banner_image_url || "",
         campaign.cta_text || "Open",
         campaign.action_text || campaign.cta_text || "Open",
         sanitizeDeepLinkTarget(campaign.deep_link_target),
         campaign.offer_label || "",
         campaign.reward_info || "",
-        campaign.priority || "NORMAL",
+        targetPriority,
         now,
         Number(campaign.end_at_epoch_ms || campaign.expires_at_epoch_ms || 0),
         Number(campaign.event_ends_at_epoch_ms || 0),
@@ -7074,6 +7205,16 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
     const wasNewInbox = Boolean(insInbox?.meta?.changes);
     if (wasNewInbox) inboxCreated++;
 
+    // Retry-safe push check: send FCM for new inbox rows OR previously saved inbox rows where push was never attempted yet!
+    let needsPush = wasNewInbox;
+    if (!needsPush && fcmConfigured) {
+      const existingMsg = await db
+        .prepare("SELECT push_attempted FROM inbox_messages WHERE message_id = ?")
+        .bind(msgId)
+        .first();
+      needsPush = Boolean(existingMsg && Number(existingMsg.push_attempted || 0) === 0);
+    }
+
     let userFcmAccepted = 0;
     let userPushFailed = 0;
     let userInvalidToken = 0;
@@ -7081,13 +7222,13 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
     let userFcmId = "";
     let userLastErr = "";
 
-    // Send FCM HTTP v1 push ONLY for newly created inbox rows (prevents duplicate pushes on retry!)
-    if (wasNewInbox && fcmConfigured) {
+    if (needsPush && fcmConfigured) {
       const prefs = await db.prepare("SELECT * FROM notification_preferences WHERE user_id = ?").bind(u.user_id).first();
       const soundEnabled = prefs ? Number(prefs.sound_enabled ?? 1) !== 0 : true;
       const vibrationEnabled = prefs ? Number(prefs.vibration_enabled ?? 1) !== 0 : true;
+      // Fetch newest registered active devices first (matching Coin Send's 5-device cap).
       const tokenRows = await db
-        .prepare("SELECT token_id, token FROM fcm_tokens WHERE user_id = ? AND enabled = 1 LIMIT 3")
+        .prepare("SELECT token_id, token FROM fcm_tokens WHERE user_id = ? AND enabled = 1 ORDER BY updated_at DESC LIMIT 5")
         .bind(u.user_id)
         .all();
       const tokens = tokenRows.results || [];
@@ -7098,9 +7239,9 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
           token: tk.token,
           title: campaign.title,
           body: campaign.description,
-          category: campaign.category,
-          channelId: resolveChannelIdForCategory(campaign.category),
-          priority: campaign.priority,
+          category: canonicalCategory,
+          channelId,
+          priority: targetPriority,
           deepLinkTarget: campaign.deep_link_target,
           messageId: msgId,
           campaignId,
@@ -7108,6 +7249,7 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
           actionText: campaign.action_text || campaign.cta_text,
           soundEnabled,
           vibrationEnabled,
+          sentAtEpochMs: now,
         });
         if (sendRes.ok) {
           userFcmAccepted = 1;
@@ -7172,9 +7314,42 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
         now
       )
       .run();
-  }
+  });
+
+  // Compute accurate cumulative stats directly from campaign_engagements (no drift on retries!)
+  const engTotals = await db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(inbox_created), 0) AS total_inbox,
+         COALESCE(SUM(push_attempted), 0) AS total_attempted,
+         COALESCE(SUM(fcm_accepted), 0) AS total_accepted,
+         COALESCE(SUM(push_failed), 0) AS total_failed,
+         COALESCE(SUM(invalid_token), 0) AS total_invalid
+       FROM campaign_engagements WHERE campaign_id = ?`
+    )
+    .bind(campaignId)
+    .first();
+
+  const isRecurring = periodIdx !== "0";
+  const totalInboxCreated = isRecurring
+    ? Number(campaign.inbox_created_count || 0) + inboxCreated
+    : Number(engTotals?.total_inbox || 0);
+  const totalFcmAccepted = isRecurring
+    ? Number(campaign.fcm_accepted_count || 0) + fcmAccepted
+    : Number(engTotals?.total_accepted || 0);
+  const totalPushFailed = isRecurring
+    ? Number(campaign.push_failed_count || 0) + pushFailed
+    : Number(engTotals?.total_failed || 0);
+  const totalInvalidTokens = isRecurring
+    ? Number(campaign.invalid_token_count || 0) + invalidTokens
+    : Number(engTotals?.total_invalid || 0);
+  const totalAttempted = Number(engTotals?.total_attempted || 0);
+  const finalErrorSummary = (lastError || String(campaign.last_error_summary || "")).slice(0, 240);
 
   let nextStatus = remainingAfterBatch > 0 ? "SENDING" : "SENT";
+  if (remainingAfterBatch === 0 && fcmConfigured && totalAttempted > 0 && totalFcmAccepted === 0 && totalPushFailed > 0) {
+    nextStatus = "FAILED";
+  }
   let nextScheduledMs = Number(campaign.scheduled_at_epoch_ms || 0);
   if (remainingAfterBatch === 0 && schedType === "RECURRING_DAILY") {
     nextStatus = "SCHEDULED";
@@ -7186,17 +7361,17 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
     if (expiryMs > 0 && nextScheduledMs >= expiryMs) nextStatus = "SENT";
   }
 
-  const nextCursor = remainingAfterBatch > 0 ? cursor + effectiveTargets.length : 0;
+  const processedCursor = Math.max(0, totalTargeted - remainingAfterBatch);
   await db
     .prepare(
       `UPDATE notification_campaigns SET
          status = ?,
          targeted_count = ?,
          queued_count = ?,
-         inbox_created_count = inbox_created_count + ?,
-         fcm_accepted_count = fcm_accepted_count + ?,
-         push_failed_count = push_failed_count + ?,
-         invalid_token_count = invalid_token_count + ?,
+         inbox_created_count = ?,
+         fcm_accepted_count = ?,
+         push_failed_count = ?,
+         invalid_token_count = ?,
          batch_cursor = ?,
          scheduled_at_epoch_ms = ?,
          last_dispatched_period = ?,
@@ -7209,14 +7384,14 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
       nextStatus,
       totalTargeted,
       remainingAfterBatch,
-      inboxCreated,
-      fcmAccepted,
-      pushFailed,
-      invalidTokens,
-      nextCursor,
+      totalInboxCreated,
+      totalFcmAccepted,
+      totalPushFailed,
+      totalInvalidTokens,
+      remainingAfterBatch > 0 ? processedCursor : 0,
       nextScheduledMs,
       periodIdx,
-      lastError.slice(0, 240),
+      finalErrorSummary,
       now,
       now,
       campaignId
@@ -7226,15 +7401,32 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
   return {
     status: nextStatus,
     targetedCount: totalTargeted,
+    totalTargetedUsers: totalTargeted,
     processedInBatch: effectiveTargets.length,
     remainingQueued: remainingAfterBatch,
+    pendingNotifications: remainingAfterBatch,
     inboxCreatedCount: inboxCreated,
-    fcmAcceptedCount: fcmAccepted,
-    pushFailedCount: pushFailed,
-    invalidTokenCount: invalidTokens,
+    totalInboxCreated,
+    fcmAcceptedCount: totalFcmAccepted,
+    successfullySent: totalFcmAccepted,
+    pushFailedCount: totalPushFailed,
+    failedDeliveries: totalPushFailed,
+    invalidTokenCount: totalInvalidTokens,
     fcmConfigured,
-    lastErrorSummary: lastError.slice(0, 240),
+    lastErrorSummary: finalErrorSummary,
   };
+}
+
+function scheduleRemainingCampaignBatches(ctx, db, campaignId, env, maxExtraBatches = 5) {
+  if (!ctx || typeof ctx.waitUntil !== "function") return;
+  ctx.waitUntil(
+    (async () => {
+      for (let i = 0; i < maxExtraBatches; i++) {
+        const res = await dispatchCampaignNow(db, campaignId, env, { batchSize: FCM_BATCH_SIZE }).catch(() => null);
+        if (!res || res.remainingQueued <= 0 || res.processedInBatch === 0) break;
+      }
+    })()
+  );
 }
 
 function userFcmFailedFlag(accepted, failed) {
@@ -7268,7 +7460,7 @@ async function processScheduledCampaigns(env) {
   return { processedCount: results.length, results };
 }
 
-async function handleAdminCampaigns(request, env, campaignId = "", subAction = "") {
+async function handleAdminCampaigns(request, env, campaignId = "", subAction = "", ctx = null) {
   const adminAuth = await requireAdmin(request, env);
   await ensureNotificationSchema(env.DB);
   const method = request.method.toUpperCase();
@@ -7282,18 +7474,20 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
       maxLevel: body.maxLevel ?? 0,
       inactiveDays: body.inactiveDays ?? 7,
       excludeOptedOut: body.excludeOptedOut !== false,
-      category: body.category || "NEW_GAME_UPDATES",
+      category: normalizeCampaignCategory(body.category || "NEW_GAME_UPDATES"),
     });
     let activeTokenCount = 0;
     if (targets.length > 0) {
-      const ids = targets.slice(0, 200).map((t) => t.user_id);
-      const placeholders = ids.map(() => "?").join(",");
-      const tkRow = await env.DB.prepare(
-        `SELECT COUNT(*) AS cnt FROM fcm_tokens WHERE enabled = 1 AND user_id IN (${placeholders})`
-      )
-        .bind(...ids)
-        .first();
-      activeTokenCount = Number(tkRow?.cnt || 0);
+      for (let i = 0; i < targets.length; i += 100) {
+        const ids = targets.slice(i, i + 100).map((t) => t.user_id);
+        const placeholders = ids.map(() => "?").join(",");
+        const tkRow = await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM fcm_tokens WHERE enabled = 1 AND user_id IN (${placeholders})`
+        )
+          .bind(...ids)
+          .first();
+        activeTokenCount += Number(tkRow?.cnt || 0);
+      }
     }
     return jsonResponse(
       {
@@ -7331,21 +7525,30 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
         .bind(campaignId)
         .first();
       const campaign = serializeCampaign(row);
+      const inboxCreated = Math.max(campaign.inboxCreatedCount, Number(engSummary?.inbox_created || 0));
+      const fcmAccepted = Math.max(campaign.fcmAcceptedCount, Number(engSummary?.fcm_accepted || 0));
+      const pushFailed = Math.max(campaign.pushFailedCount, Number(engSummary?.failed || 0));
+      const invalidTokens = Math.max(campaign.invalidTokenCount, Number(engSummary?.invalid_tokens || 0));
       return jsonResponse(
         {
           campaign,
           analytics: {
             campaignId,
             targetedUsers: campaign.targetedCount,
+            totalTargetedUsers: campaign.targetedCount,
             queuedCount: campaign.queuedCount,
-            inboxCreated: Math.max(campaign.inboxCreatedCount, Number(engSummary?.inbox_created || 0)),
-            fcmAccepted: Math.max(campaign.fcmAcceptedCount, Number(engSummary?.fcm_accepted || 0)),
+            pendingNotifications: campaign.queuedCount,
+            inboxCreated,
+            fcmAccepted,
+            successfullySent: fcmAccepted,
             pushDelivered: Math.max(campaign.deliveredCount, Number(engSummary?.delivered || 0)),
-            pushFailed: Math.max(campaign.pushFailedCount, Number(engSummary?.failed || 0)),
-            invalidTokens: Math.max(campaign.invalidTokenCount, Number(engSummary?.invalid_tokens || 0)),
+            pushFailed,
+            failedDeliveries: pushFailed,
+            invalidTokens,
             readCount: Number(engSummary?.read_count || campaign.readCount),
             clickThroughs: Number(engSummary?.clicked_count || campaign.clickThroughCount),
             ctaClicks: Number(engSummary?.cta_count || campaign.ctaClickCount),
+            lastErrorSummary: campaign.lastErrorSummary,
           },
           fcmConfigured: Boolean(parseFcmServiceAccount(env)),
         },
@@ -7381,6 +7584,9 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
 
   if (subAction === "dispatch" || subAction === "send") {
     const stats = await dispatchCampaignNow(env.DB, campaignId, env, { batchSize: FCM_BATCH_SIZE });
+    if (stats.remainingQueued > 0) {
+      scheduleRemainingCampaignBatches(ctx, env.DB, campaignId, env);
+    }
     await writeAdminAuditLog(env.DB, adminAuth, "DISPATCH_CAMPAIGN", campaignId, "", JSON.stringify(stats));
     return jsonResponse({ dispatched: true, ...stats }, 200, request, env);
   }
@@ -7410,11 +7616,13 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
     }
     const body = await readJsonBody(request);
     const title = body.title !== undefined ? String(body.title).trim().slice(0, 120) : existing.title;
-    const description = body.description !== undefined ? String(body.description).trim().slice(0, 500) : existing.description;
+    const rawDesc = body.description !== undefined ? body.description : (body.message !== undefined ? body.message : body.body);
+    const description = rawDesc !== undefined ? String(rawDesc).trim().slice(0, 500) : existing.description;
     if (!title || !description) throw new HttpError(400, "title and description are required");
-    const category = body.category ? String(body.category).toUpperCase() : existing.category;
+    const category = body.category ? normalizeCampaignCategory(body.category) : existing.category;
     const tabGroup = normalizeInboxTabFilter(body.tabGroup || resolveTabGroupForCategory(category));
-    const banner = body.bannerImageUrl !== undefined ? sanitizeBannerUrl(body.bannerImageUrl, true) : existing.banner_image_url;
+    const rawBanner = body.bannerImageUrl !== undefined ? body.bannerImageUrl : (body.imageUrl !== undefined ? body.imageUrl : body.image);
+    const banner = rawBanner !== undefined ? sanitizeBannerUrl(rawBanner, true) : existing.banner_image_url;
     const deepLink = body.deepLinkTarget ? sanitizeDeepLinkTarget(body.deepLinkTarget) : existing.deep_link_target;
     const now = Date.now();
     await env.DB.prepare(
@@ -7473,18 +7681,20 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
   const body = await readJsonBody(request);
   const id = randomId("camp");
   const title = String(body.title || "").trim().slice(0, 120);
-  const description = String(body.description || "").trim().slice(0, 500);
+  const description = String(body.description ?? body.message ?? body.body ?? "").trim().slice(0, 500);
   if (!title || !description) throw new HttpError(400, "title and description are required");
 
   const saveAsDraft = body.saveAsDraft === true || String(body.status || "").toUpperCase() === "DRAFT";
   const rawSchedule = String(body.scheduleType || "IMMEDIATE").toUpperCase();
   const scheduleType = rawSchedule === "SEND_NOW" ? "IMMEDIATE" : rawSchedule;
   const initialStatus = saveAsDraft ? "DRAFT" : (scheduleType === "IMMEDIATE" ? "SENDING" : "SCHEDULED");
-  const category = String(body.category || "NEW_GAME_UPDATES").toUpperCase();
+  const category = normalizeCampaignCategory(body.category || "NEW_GAME_UPDATES");
   const tabGroup = normalizeInboxTabFilter(body.tabGroup || resolveTabGroupForCategory(category));
-  const bannerImageUrl = sanitizeBannerUrl(body.bannerImageUrl || "", true);
-  const deepLinkTarget = sanitizeDeepLinkTarget(body.deepLinkTarget || "INBOX");
+  const bannerImageUrl = sanitizeBannerUrl(body.bannerImageUrl ?? body.imageUrl ?? body.image ?? "", true);
+  const deepLinkTarget = sanitizeDeepLinkTarget(body.deepLinkTarget || (category === "NEW_EVENTS" ? "EVENT_SCREEN" : category === "TOURNAMENT_ANNOUNCEMENTS" ? "TOURNAMENT" : "INBOX"));
   const endAtMs = clamp(body.endAtEpochMs ?? body.expiresAtEpochMs ?? 0, 0, 9_999_999_999_999);
+  const rawPriority = String(body.priority || "HIGH").trim().toUpperCase();
+  const priority = ["LOW", "NORMAL", "HIGH", "URGENT"].includes(rawPriority) ? rawPriority : "HIGH";
 
   await env.DB.prepare(
     `INSERT INTO notification_campaigns (
@@ -7510,7 +7720,7 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
       deepLinkTarget,
       String(body.offerLabel || "").slice(0, 60),
       String(body.rewardInfo || "").slice(0, 120),
-      String(body.priority || "NORMAL").toUpperCase(),
+      priority,
       normalizeTargetMode(body.targetMode || "ALL"),
       JSON.stringify(Array.isArray(body.targetUserIds) ? body.targetUserIds : []),
       clamp(body.minLevel ?? 0, 0, 1000),
@@ -7535,6 +7745,9 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
   if (!saveAsDraft && scheduleType === "IMMEDIATE") {
     dispatchStats = await dispatchCampaignNow(env.DB, id, env, { batchSize: FCM_BATCH_SIZE });
     finalStatus = dispatchStats.status || "SENT";
+    if (dispatchStats.remainingQueued > 0) {
+      scheduleRemainingCampaignBatches(ctx, env.DB, id, env);
+    }
   }
   await writeAdminAuditLog(env.DB, adminAuth, saveAsDraft ? "SAVE_DRAFT_CAMPAIGN" : "CREATE_CAMPAIGN", id, title, `schedule=${scheduleType}, status=${finalStatus}`);
   return jsonResponse({ campaignId: id, status: finalStatus, dispatchStats, fcmConfigured: Boolean(parseFcmServiceAccount(env)) }, 201, request, env);
@@ -8997,7 +9210,7 @@ async function handleAdminReleaseReady(request, env) {
   return jsonResponse({ checklist }, 200, request, env);
 }
 
-async function routeRequest(request, env) {
+async function routeRequest(request, env, ctx = null) {
   if (String(request.method || "").toUpperCase() === "OPTIONS") {
     const originHeader = request.headers.get("Origin");
     const cors = getCorsHeaders(request, env, true);
@@ -9198,10 +9411,10 @@ async function routeRequest(request, env) {
     return handleAdminDice(request, runtimeEnv, m[1]);
   }
   if (path === "/api/admin/campaigns" && (method === "GET" || method === "POST")) {
-    return handleAdminCampaigns(request, runtimeEnv);
+    return handleAdminCampaigns(request, runtimeEnv, "", "", ctx);
   }
   if (path === "/api/admin/campaigns/estimate" && method === "POST") {
-    return handleAdminCampaigns(request, runtimeEnv, "", "estimate");
+    return handleAdminCampaigns(request, runtimeEnv, "", "estimate", ctx);
   }
   if (path === "/api/admin/notifications/process-scheduled" && method === "POST") {
     await requireAdmin(request, runtimeEnv);
@@ -9253,17 +9466,17 @@ async function routeRequest(request, env) {
   }
 
   if ((m = path.match(/^\/api\/admin\/campaigns\/([^/]+)\/(engagements|stats|cancel|dispatch|send|schedule)$/)) && (method === "GET" || method === "POST")) {
-    return handleAdminCampaigns(request, runtimeEnv, m[1], m[2]);
+    return handleAdminCampaigns(request, runtimeEnv, m[1], m[2], ctx);
   }
 
   throw new HttpError(404, `Route not found: ${method} ${path}`);
 }
 
 export default {
-  async fetch(request, env = {}) {
+  async fetch(request, env = {}, ctx = null) {
     let response;
     try {
-      response = await routeRequest(request, env);
+      response = await routeRequest(request, env, ctx);
     } catch (err) {
       if (err instanceof HttpError) {
         const body = { error: err.message, code: err.code };
@@ -9299,6 +9512,7 @@ export {
   sanitizeBannerUrl,
   sanitizeDeepLinkTarget,
   resolveChannelIdForCategory,
+  normalizeCampaignCategory,
   isCategoryOptedIn,
   processScheduledCampaigns,
   inspectZipApkBytes,
