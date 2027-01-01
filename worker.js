@@ -4554,15 +4554,21 @@ function normalizeInboxTabFilter(rawTab) {
   return t;
 }
 
+const BROADCAST_HIGH_CHANNELS = new Set([
+  "ludo_hero_general_v2",
+  "ludo_hero_tournament_v2",
+  "ludo_hero_promotions_v2",
+]);
+
 function resolveChannelIdForCategory(category) {
   const c = normalizeCampaignCategory(category);
   if (["WALLET_CREDIT", "WALLET_DEBIT"].includes(c)) return "ludo_crown_wallet";
   if (["DAILY_BONUS", "SPECIAL_REWARDS", "DAILY_LOGIN_REWARDS"].includes(c)) return "ludo_hero_rewards";
   if (["IMPORTANT_ACCOUNT", "SECURITY_ALERT", "ACCOUNT_STATUS", "MAINTENANCE_ALERTS"].includes(c)) return "ludo_crown_account";
   if (["MATCH_INVITATIONS", "MATCH_VICTORY", "GAME_ALERT"].includes(c)) return "ludo_hero_match_invites";
-  if (["TOURNAMENT_ANNOUNCEMENTS", "NEW_EVENTS", "LEADERBOARD_UPDATES"].includes(c)) return "ludo_hero_tournament";
-  if (["PROMOTIONAL_OFFERS", "FESTIVAL_OFFERS", "COIN_DIAMOND_OFFERS", "VIP_MEMBERSHIP_OFFERS"].includes(c)) return "ludo_hero_promotions";
-  return "ludo_hero_general";
+  if (["TOURNAMENT_ANNOUNCEMENTS", "NEW_EVENTS", "LEADERBOARD_UPDATES"].includes(c)) return "ludo_hero_tournament_v2";
+  if (["PROMOTIONAL_OFFERS", "FESTIVAL_OFFERS", "COIN_DIAMOND_OFFERS", "VIP_MEMBERSHIP_OFFERS"].includes(c)) return "ludo_hero_promotions_v2";
+  return "ludo_hero_general_v2";
 }
 
 function isCategoryOptedIn(category, prefsRow) {
@@ -5081,7 +5087,11 @@ async function sendFcmV1Message(env, payload) {
   const category = String(payload.category || "NEW_GAME_UPDATES").toUpperCase();
   const channelId = payload.channelId || resolveChannelIdForCategory(category);
   const priority = String(payload.priority || "NORMAL").toUpperCase();
-  const isHigh = priority === "HIGH" || priority === "URGENT" || NON_SUPPRESSIBLE_CATEGORIES.has(category);
+  const isHigh =
+    priority === "HIGH" ||
+    priority === "URGENT" ||
+    NON_SUPPRESSIBLE_CATEGORIES.has(category) ||
+    (BROADCAST_HIGH_CHANNELS.has(channelId) && priority !== "LOW");
   const deepLinkTarget = sanitizeDeepLinkTarget(payload.deepLinkTarget);
   const imageUrl = sanitizeHttpsPushImageUrl(payload.bannerImageUrl);
   const soundEnabled = payload.soundEnabled !== false;
@@ -7122,7 +7132,8 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
         : "0";
 
   const fcmConfigured = Boolean(env && parseFcmServiceAccount(env));
-  const targetPriority = String(campaign.priority || "HIGH").toUpperCase();
+  const rawCampaignPriority = String(campaign.priority || "HIGH").toUpperCase();
+  const targetPriority = rawCampaignPriority === "LOW" ? "LOW" : "HIGH";
   const channelId = resolveChannelIdForCategory(canonicalCategory);
   const tabGroup = normalizeInboxTabFilter(campaign.tab_group || resolveTabGroupForCategory(canonicalCategory));
 
