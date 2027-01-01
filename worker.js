@@ -10,7 +10,7 @@
  * - GOOGLE_CLIENT_ID (Var/Secret: comma-separated Web/Android Google OAuth Client IDs)
  * - FIREBASE_PROJECT_ID (Var: default "gen-lang-client-0983345246")
  * - ADMIN_BOOTSTRAP_EMAIL (Var: default "mdm683535@gmail.com")
- * - ALLOWED_ORIGINS (Var: comma-separated allowed Web Admin Panel origins, e.g. "https://admin.example.com")
+ * - ALLOW_ORIGINS (Var: comma-separated allowed Web Admin Panel origins, e.g. "https://admin.ludohero.fun"; ALLOWED_ORIGINS also supported as fallback)
  * - REQUIRE_ADMOB_SSV (Var: "true" | "false", defaults to "false" unless SSV callback URL is live)
  */
 
@@ -832,21 +832,113 @@ class HttpError extends Error {
   }
 }
 
-function getCorsHeaders(request, env) {
-  const origin = request.headers.get("Origin");
-  if (!origin) return {};
-  const allowed = String(env.ALLOWED_ORIGINS || "")
+const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
+  "https://admin.ludohero.fun",
+]);
+
+const CORS_ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+const CORS_ALLOWED_HEADERS =
+  "Authorization, Content-Type, Accept, Origin, X-Requested-With, X-App-Version-Code";
+const CORS_EXPOSED_HEADERS =
+  "Content-Length, Content-Disposition, X-Apk-Sha256, X-Apk-Version-Code";
+
+function normalizeOrigin(raw) {
+  let value = String(raw || "").trim();
+  if (!value) return "";
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  // Never emit wildcard CORS on authenticated endpoints.
+  if (!value || value === "*") return "";
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    return parsed.origin.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function getAllowedOrigins(env = {}) {
+  const allowed = new Set(DEFAULT_ALLOWED_ORIGINS);
+  const rawSources = [env?.ALLOW_ORIGINS, env?.ALLOWED_ORIGINS];
+  for (const source of rawSources) {
+    if (!source) continue;
+    for (const part of String(source).split(/[,\s;]+/)) {
+      const normalized = normalizeOrigin(part);
+      if (normalized) allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
+function resolveAllowedOrigin(request, env = {}) {
+  if (!request?.headers) return "";
+  const rawOrigin = request.headers.get("Origin");
+  if (!rawOrigin) return "";
+  const normalized = normalizeOrigin(rawOrigin);
+  if (!normalized) return "";
+  const allowed = getAllowedOrigins(env);
+  return allowed.has(normalized) ? normalized : "";
+}
+
+function appendVaryHeader(headers, value) {
+  const existing = headers.get("Vary") || "";
+  const parts = existing
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  if (!allowed.includes(origin)) return {};
+  const seen = new Set(parts.map((s) => s.toLowerCase()));
+  for (const token of String(value).split(",").map((s) => s.trim()).filter(Boolean)) {
+    const lower = token.toLowerCase();
+    if (!seen.has(lower)) {
+      parts.push(token);
+      seen.add(lower);
+    }
+  }
+  if (parts.length > 0) {
+    headers.set("Vary", parts.join(", "));
+  }
+}
+
+function getCorsHeaders(request, env = {}, isPreflight = false) {
+  const allowedOrigin = resolveAllowedOrigin(request, env);
+  if (!allowedOrigin) return {};
   return {
-    "Access-Control-Allow-Origin": origin,
-    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-App-Version-Code",
+    "Access-Control-Allow-Origin": allowedOrigin,
+    "Access-Control-Allow-Methods": CORS_ALLOWED_METHODS,
+    "Access-Control-Allow-Headers": CORS_ALLOWED_HEADERS,
+    "Access-Control-Expose-Headers": CORS_EXPOSED_HEADERS,
     "Access-Control-Max-Age": "86400",
-    Vary: "Origin",
+    Vary: isPreflight ? "Origin, Access-Control-Request-Headers" : "Origin",
   };
+}
+
+function applyCorsHeaders(response, request, env = {}) {
+  if (!(response instanceof Response)) return response;
+  const isPreflight = String(request?.method || "").toUpperCase() === "OPTIONS";
+  const headers = new Headers(response.headers);
+  const cors = getCorsHeaders(request, env, isPreflight);
+  if (Object.keys(cors).length > 0) {
+    for (const [key, value] of Object.entries(cors)) {
+      if (key.toLowerCase() === "vary") {
+        appendVaryHeader(headers, value);
+      } else {
+        headers.set(key, value);
+      }
+    }
+  } else if (request?.headers?.get("Origin")) {
+    appendVaryHeader(headers, "Origin");
+  }
+  const body = response.status === 204 || response.status === 304 ? null : response.body;
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 function jsonResponse(data, status = 200, request = null, env = {}) {
@@ -8906,12 +8998,24 @@ async function handleAdminReleaseReady(request, env) {
 }
 
 async function routeRequest(request, env) {
-  if (request.method === "OPTIONS") {
-    const cors = getCorsHeaders(request, env);
-    if (request.headers.get("Origin") && Object.keys(cors).length === 0) {
-      return new Response("CORS origin not allowed", { status: 403 });
+  if (String(request.method || "").toUpperCase() === "OPTIONS") {
+    const originHeader = request.headers.get("Origin");
+    const cors = getCorsHeaders(request, env, true);
+    if (originHeader && Object.keys(cors).length === 0) {
+      return jsonResponse(
+        { error: "CORS origin not allowed", code: "CORS_ORIGIN_NOT_ALLOWED" },
+        403,
+        request,
+        env
+      );
     }
-    return new Response(null, { status: 204, headers: cors });
+    return new Response(null, {
+      status: 204,
+      headers: {
+        Allow: CORS_ALLOWED_METHODS,
+        ...cors,
+      },
+    });
   }
 
   // Normalize duplicate slashes and trailing slashes for reliable routing
@@ -9156,18 +9260,21 @@ async function routeRequest(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env = {}) {
+    let response;
     try {
-      return await routeRequest(request, env);
+      response = await routeRequest(request, env);
     } catch (err) {
       if (err instanceof HttpError) {
         const body = { error: err.message, code: err.code };
         if (err.maintenance) body.maintenance = err.maintenance;
-        return jsonResponse(body, err.status, request, env);
+        response = jsonResponse(body, err.status, request, env);
+      } else {
+        console.error("Unhandled Worker Error:", err?.stack || err?.message || err);
+        response = jsonResponse({ error: "Internal server error", code: "INTERNAL_ERROR" }, 500, request, env);
       }
-      console.error("Unhandled Worker Error:", err?.stack || err?.message || err);
-      return jsonResponse({ error: "Internal server error", code: "INTERNAL_ERROR" }, 500, request, env);
     }
+    return applyCorsHeaders(response, request, env);
   },
 
   async scheduled(_event, env) {
@@ -9197,4 +9304,9 @@ export {
   inspectZipApkBytes,
   evaluateVersionUpdateRequirement,
   computeReleaseReadyChecklist,
+  DEFAULT_ALLOWED_ORIGINS,
+  normalizeOrigin,
+  getAllowedOrigins,
+  getCorsHeaders,
+  applyCorsHeaders,
 };
