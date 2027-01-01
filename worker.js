@@ -4972,13 +4972,21 @@ async function sendFcmV1Message(env, payload) {
     roomCode: String(payload.roomCode || "").slice(0, 24),
   };
 
+  const isPrivateChannel =
+    channelId === "ludo_crown_wallet" || channelId === "ludo_crown_account";
+  const dedupTag = String(payload.messageId || payload.campaignId || "").slice(0, 64);
+
   const androidNotification = {
     channel_id: channelId,
+    icon: "ic_notification_crown",
+    color: "#1565C0",
     default_sound: soundEnabled,
     default_vibrate_timings: vibrationEnabled,
     notification_priority: isHigh ? "PRIORITY_HIGH" : "PRIORITY_DEFAULT",
-    click_action: "FLUTTER_NOTIFICATION_CLICK",
+    visibility: isPrivateChannel ? "PRIVATE" : "PUBLIC",
   };
+  if (soundEnabled) androidNotification.sound = "default";
+  if (dedupTag) androidNotification.tag = dedupTag;
   if (imageUrl) androidNotification.image = imageUrl;
 
   const fcmBody = {
@@ -5053,10 +5061,11 @@ async function sendFcmV1Message(env, payload) {
       continue;
     }
 
-    // Invalid / unregistered token: deactivate immediately, do not retry
+    // Invalid / unregistered / mismatched-project token: deactivate immediately, do not retry
     const isInvalidToken =
       resp.status === 404 ||
       errCode === "UNREGISTERED" ||
+      errCode === "SENDER_ID_MISMATCH" ||
       (errCode === "INVALID_ARGUMENT" && /registration token|not a valid fcm|invalid.*token/i.test(errMsg));
     if (isInvalidToken) {
       return {
@@ -6655,7 +6664,7 @@ async function handleAdminTournaments(request, env, tournamentId = "") {
           campaign_id, campaign_name, created_by_uid, sender_name, title, description,
           category, tab_group, cta_text, action_text, deep_link_target, reward_info,
           priority, target_mode, schedule_type, status, start_at_epoch_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, 'Ludo Crown', ?, ?, 'TOURNAMENT_ANNOUNCEMENTS', 'EVENTS', 'Join Tournament', 'Join Tournament', 'TOURNAMENT', ?, 'HIGH', 'ALL', 'IMMEDIATE', 'SENDING', ?, ?, ?)`
+        ) VALUES (?, ?, ?, 'Ludo Hero', ?, ?, 'TOURNAMENT_ANNOUNCEMENTS', 'EVENTS', 'Join Tournament', 'Join Tournament', 'TOURNAMENT', ?, 'HIGH', 'ALL', 'IMMEDIATE', 'SENDING', ?, ?, ?)`
       )
         .bind(
           campId,
@@ -6950,7 +6959,7 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
         msgId,
         u.user_id,
         campaignId,
-        campaign.sender_name || "Ludo Crown",
+        campaign.sender_name || "Ludo Hero",
         campaign.title,
         campaign.description,
         campaign.category,
@@ -7132,6 +7141,7 @@ async function dispatchCampaignNow(db, campaignId, env = null, { batchSize = FCM
     pushFailedCount: pushFailed,
     invalidTokenCount: invalidTokens,
     fcmConfigured,
+    lastErrorSummary: lastError.slice(0, 240),
   };
 }
 
@@ -7397,7 +7407,7 @@ async function handleAdminCampaigns(request, env, campaignId = "", subAction = "
       id,
       String(body.campaignName || title).slice(0, 80),
       adminAuth.uid,
-      String(body.senderName || "Ludo Crown").slice(0, 60),
+      String(body.senderName || "Ludo Hero").slice(0, 60),
       title,
       description,
       category,
