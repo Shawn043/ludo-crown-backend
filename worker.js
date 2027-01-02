@@ -5097,6 +5097,10 @@ async function sendFcmV1Message(env, payload) {
   const soundEnabled = payload.soundEnabled !== false;
   const vibrationEnabled = payload.vibrationEnabled !== false;
 
+  const isPrivateChannel =
+    channelId === "ludo_crown_wallet" || channelId === "ludo_crown_account";
+  const dedupTag = String(payload.messageId || payload.campaignId || "").slice(0, 64);
+
   const dataMap = {
     title: String(payload.title || "").slice(0, 120),
     description: String(payload.body || "").slice(0, 500),
@@ -5106,43 +5110,29 @@ async function sendFcmV1Message(env, payload) {
     deepLinkTarget,
     messageId: String(payload.messageId || ""),
     campaignId: String(payload.campaignId || ""),
-    priority,
+    priority: isHigh ? "HIGH" : priority,
     actionText: String(payload.actionText || payload.ctaText || "").slice(0, 40),
     bannerImageUrl: imageUrl,
     roomCode: String(payload.roomCode || "").slice(0, 24),
     sentAtEpochMs: String(payload.sentAtEpochMs || Date.now()),
-  };
-
-  const isPrivateChannel =
-    channelId === "ludo_crown_wallet" || channelId === "ludo_crown_account";
-  const dedupTag = String(payload.messageId || payload.campaignId || "").slice(0, 64);
-
-  const androidNotification = {
-    channel_id: channelId,
+    soundEnabled: String(soundEnabled),
+    vibrationEnabled: String(vibrationEnabled),
+    visibility: isPrivateChannel ? "PRIVATE" : "PUBLIC",
     icon: "ic_notification_logo",
     color: "#D99600",
-    default_sound: soundEnabled,
-    default_vibrate_timings: vibrationEnabled,
-    notification_priority: isHigh ? "PRIORITY_HIGH" : "PRIORITY_DEFAULT",
-    visibility: isPrivateChannel ? "PRIVATE" : "PUBLIC",
+    tag: dedupTag,
   };
-  if (soundEnabled) androidNotification.sound = "default";
-  if (dedupTag) androidNotification.tag = dedupTag;
-  if (imageUrl) androidNotification.image = imageUrl;
 
+  // Data-only high-priority FCM payload ensures Android routes foreground, background,
+  // and closed-app pushes through LudoFirebaseMessagingService.onMessageReceived()
+  // so setLargeIcon(officialLogo) and monochrome LH small icon always render.
   const fcmBody = {
     message: {
       token: String(payload.token || ""),
-      notification: {
-        title: dataMap.title,
-        body: dataMap.body,
-        ...(imageUrl ? { image: imageUrl } : {}),
-      },
       data: dataMap,
       android: {
         priority: isHigh ? "HIGH" : "NORMAL",
         ttl: "86400s",
-        notification: androidNotification,
       },
     },
   };
