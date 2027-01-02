@@ -5119,8 +5119,8 @@ async function sendFcmV1Message(env, payload) {
 
   const androidNotification = {
     channel_id: channelId,
-    icon: "ic_notification_crown",
-    color: "#1565C0",
+    icon: "ic_notification_logo",
+    color: "#D99600",
     default_sound: soundEnabled,
     default_vibrate_timings: vibrationEnabled,
     notification_priority: isHigh ? "PRIORITY_HIGH" : "PRIORITY_DEFAULT",
@@ -6543,7 +6543,7 @@ async function handleAdminGrantRole(request, env) {
   return jsonResponse({ ok: true, targetUid, granted: grant, role }, 200, request, env);
 }
 
-async function handleAdminSettings(request, env) {
+async function handleAdminSettings(request, env, ctx = null) {
   const adminAuth = await requireAdmin(request, env);
   if (request.method === "GET") return handleGetGameSettings(request, env);
 
@@ -6626,6 +6626,18 @@ async function handleAdminSettings(request, env) {
     nextEndEpochMs = 0;
   }
 
+  let didTransitionMaintOn = false;
+  if (!wasMaintOn && nextMaintMode === 1) {
+    const maintClaimRes = await env.DB.prepare(
+      `UPDATE game_settings
+       SET maintenance_mode = 1, updated_at = ?
+       WHERE config_id = 'gameSettings' AND maintenance_mode = 0`
+    )
+      .bind(now)
+      .run();
+    didTransitionMaintOn = Boolean(maintClaimRes?.meta?.changes);
+  }
+
   await env.DB.prepare(
     `UPDATE game_settings SET
       starting_coins = ?, daily_reward_coins = ?, win_reward_coins = ?,
@@ -6675,6 +6687,18 @@ async function handleAdminSettings(request, env) {
     }
   }
 
+  let notificationResult = null;
+  if (didTransitionMaintOn && nextMaintMode === 1) {
+    const maintCampaignId = `auto_maint_${nextStartedAt || now}`;
+    notificationResult = await triggerSystemBroadcastCampaign(env, ctx, {
+      campaignId: maintCampaignId,
+      campaignName: "Auto: Maintenance Mode ON",
+      adminUid: adminAuth.uid,
+      excludeOptedOut: false,
+      ...SYSTEM_MAINTENANCE_NOTIFICATION,
+    });
+  }
+
   const updatedSettings = await getSettings(env.DB);
   const firestoreSync = await syncGameSettingsToFirestore(env, updatedSettings);
 
@@ -6692,19 +6716,24 @@ async function handleAdminSettings(request, env) {
   // Note: Turning maintenance OFF strictly preserves app_update_config.force_update and min_required_version_code.
   const appUpdateConfig = await getAppUpdateConfig(env.DB);
 
+  const notifSummary = notificationResult
+    ? (notificationResult.triggered ? notificationResult.status : notificationResult.duplicate ? "dup" : "err")
+    : "none";
+
   await writeAdminAuditLog(
     env.DB,
     adminAuth,
     "UPDATE_GAME_SETTINGS",
     "gameSettings",
     "Config",
-    `Updated global economy (defaultFee=${nextDefaultFee}, maint=${nextMaintMode}, mins=${nextMaintMins}, end=${nextEndEpochMs}, forceUpdatePreserved=${Number(appUpdateConfig.force_update) === 1}, fsSync=${firestoreSync.code})`
+    `Updated global economy (defaultFee=${nextDefaultFee}, maint=${nextMaintMode}, mins=${nextMaintMins}, end=${nextEndEpochMs}, forceUpdatePreserved=${Number(appUpdateConfig.force_update) === 1}, fsSync=${firestoreSync.code}, notif=${notifSummary})`
   );
   return handleGetGameSettings(request, env, {
     interruptedRoomsCount,
     firestoreSync,
     emergencyOverrideUsed,
     forceUpdatePreserved: Number(appUpdateConfig.force_update) === 1,
+    notificationResult,
   });
 }
 
@@ -7438,6 +7467,119 @@ function scheduleRemainingCampaignBatches(ctx, db, campaignId, env, maxExtraBatc
       }
     })()
   );
+}
+
+const SYSTEM_MAINTENANCE_NOTIFICATION = {
+  title: "Scheduled Maintenance",
+  description: "LUDO HERO is temporarily under maintenance. Please check back soon!",
+  category: "MAINTENANCE_ALERTS",
+  tabGroup: "ANNOUNCEMENTS",
+  deepLinkTarget: "HOME",
+  priority: "URGENT",
+  ctaText: "Check Status",
+};
+
+const SYSTEM_APP_UPDATE_NOTIFICATION = {
+  title: "New Update Available!",
+  description: "A new version of LUDO HERO is available. Update now to enjoy the latest features and improvements!",
+  category: "NEW_GAME_UPDATES",
+  tabGroup: "ANNOUNCEMENTS",
+  deepLinkTarget: "HOME",
+  priority: "HIGH",
+  ctaText: "Update Now",
+};
+
+async function triggerSystemBroadcastCampaign(env, ctx, spec) {
+  const campaignId = String(spec?.campaignId || "").trim().slice(0, 120);
+  const title = String(spec?.title || "").trim().slice(0, 120);
+  const description = String(spec?.description || "").trim().slice(0, 500);
+  if (!campaignId || !title || !description || !env?.DB) {
+    return { triggered: false, skipped: true, reason: "INVALID_SPEC", campaignId };
+  }
+  try {
+    await ensureNotificationSchema(env.DB);
+    const now = Date.now();
+    const category = normalizeCampaignCategory(spec.category || "NEW_GAME_UPDATES");
+    const tabGroup = normalizeInboxTabFilter(spec.tabGroup || resolveTabGroupForCategory(category));
+    const deepLinkTarget = sanitizeDeepLinkTarget(spec.deepLinkTarget || "HOME");
+    const rawPriority = String(spec.priority || "HIGH").trim().toUpperCase();
+    const priority = ["LOW", "NORMAL", "HIGH", "URGENT"].includes(rawPriority) ? rawPriority : "HIGH";
+    const ctaText = String(spec.ctaText || "Open").trim().slice(0, 40) || "Open";
+    const actionText = String(spec.actionText || ctaText).trim().slice(0, 40) || ctaText;
+    const excludeOptedOut = spec.excludeOptedOut === true ? 1 : 0;
+    const adminUid = String(spec.adminUid || "").slice(0, 120);
+    const campaignName = String(spec.campaignName || title).slice(0, 80);
+
+    const insRes = await env.DB.prepare(
+      `INSERT OR IGNORE INTO notification_campaigns (
+        campaign_id, campaign_name, created_by_uid, sender_name, title, description,
+        category, tab_group, banner_image_url, cta_text, action_text, deep_link_target,
+        offer_label, reward_info, priority, target_mode, target_user_ids_json,
+        min_level, max_level, inactive_days, exclude_opted_out, schedule_type, status,
+        scheduled_at_epoch_ms, start_at_epoch_ms, end_at_epoch_ms, expires_at_epoch_ms,
+        event_ends_at_epoch_ms, timezone_id, created_at, updated_at
+      ) VALUES (?, ?, ?, 'Ludo Hero', ?, ?, ?, ?, '', ?, ?, ?, '', '', ?, 'ALL', '[]', 0, 0, 0, ?, 'IMMEDIATE', 'SENDING', 0, ?, 0, 0, 0, 'UTC', ?, ?)`
+    )
+      .bind(
+        campaignId,
+        campaignName,
+        adminUid,
+        title,
+        description,
+        category,
+        tabGroup,
+        ctaText,
+        actionText,
+        deepLinkTarget,
+        priority,
+        excludeOptedOut,
+        now,
+        now,
+        now
+      )
+      .run();
+
+    if (!insRes?.meta?.changes) {
+      return {
+        triggered: false,
+        skipped: true,
+        duplicate: true,
+        campaignId,
+        title,
+        description,
+        category,
+      };
+    }
+
+    const dispatchStats = await dispatchCampaignNow(env.DB, campaignId, env, { batchSize: FCM_BATCH_SIZE });
+    if (dispatchStats.remainingQueued > 0) {
+      scheduleRemainingCampaignBatches(ctx, env.DB, campaignId, env);
+    }
+
+    return {
+      triggered: true,
+      skipped: false,
+      duplicate: false,
+      campaignId,
+      title,
+      description,
+      category,
+      status: dispatchStats.status || "SENT",
+      fcmConfigured: Boolean(dispatchStats.fcmConfigured),
+      dispatchStats,
+    };
+  } catch (err) {
+    console.warn(`System broadcast campaign failed (${campaignId}):`, err?.message || err);
+    return {
+      triggered: false,
+      skipped: false,
+      duplicate: false,
+      campaignId,
+      title,
+      description,
+      error: String(err?.message || err).slice(0, 200),
+    };
+  }
 }
 
 function userFcmFailedFlag(accepted, failed) {
@@ -8840,7 +8982,7 @@ async function handleAdminUploadApk(request, env) {
   );
 }
 
-async function handleAdminPublishRelease(request, env) {
+async function handleAdminPublishRelease(request, env, ctx = null) {
   const adminAuth = await requireAdmin(request, env);
   await ensureAppUpdateSchema(env.DB);
   const body = await readJsonBody(request);
@@ -8878,6 +9020,7 @@ async function handleAdminPublishRelease(request, env) {
   const playStoreUrl = body.playStoreUrl !== undefined ? String(body.playStoreUrl || "").trim() : String(cfg.play_store_url || "");
   const pinnedCert = normalizeCertSha256(cfg.allowed_signing_cert_sha256 || release.signing_cert_sha256 || "");
   const resolvedUrl = resolveHttpsApkUrl(request.url, env, release);
+  const wasAlreadyPublished = String(release.status || "").toUpperCase() === "PUBLISHED";
   const now = Date.now();
 
   await env.DB.batch([
@@ -8941,13 +9084,28 @@ async function handleAdminPublishRelease(request, env) {
     ),
   ]);
 
+  let notificationResult = null;
+  if (!wasAlreadyPublished) {
+    notificationResult = await triggerSystemBroadcastCampaign(env, ctx, {
+      campaignId: `auto_release_${release.release_id}`,
+      campaignName: `Auto: APK Release v${release.version_name} (${release.version_code})`,
+      adminUid: adminAuth.uid,
+      excludeOptedOut: false,
+      ...SYSTEM_APP_UPDATE_NOTIFICATION,
+    });
+  }
+
+  const notifSummary = notificationResult
+    ? (notificationResult.triggered ? notificationResult.status : notificationResult.duplicate ? "dup" : "err")
+    : "none";
+
   await writeAdminAuditLog(
     env.DB,
     adminAuth,
     "APP_RELEASE_PUBLISHED",
     release.release_id,
     `v${release.version_name} (${release.version_code})`,
-    `force=${forceUpdate}, optional=${optionalUpdate}, minVC=${minRequiredVc}, provider=${provider}`
+    `force=${forceUpdate}, optional=${optionalUpdate}, minVC=${minRequiredVc}, provider=${provider}, notif=${notifSummary}`
   );
 
   const updatedCfg = await getAppUpdateConfig(env.DB);
@@ -8959,6 +9117,7 @@ async function handleAdminPublishRelease(request, env) {
       config: serializeAppUpdateConfig(updatedCfg, request.url, env),
       release: serializeAppRelease(updatedRelease, request.url, env),
       checklist,
+      notificationResult,
     },
     200,
     request,
@@ -9402,7 +9561,7 @@ async function routeRequest(request, env, ctx = null) {
   if (method === "GET" && path === "/api/admin/entry-fee-tiers") {
     return handleAdminEntryFeeTiers(request, runtimeEnv);
   }
-  if ((method === "GET" || method === "PUT") && path === "/api/admin/settings") return handleAdminSettings(request, runtimeEnv);
+  if ((method === "GET" || method === "PUT") && path === "/api/admin/settings") return handleAdminSettings(request, runtimeEnv, ctx);
   if (method === "GET" && path === "/api/admin/diagnostics") return handleAdminDiagnostics(request, runtimeEnv);
   if (method === "GET" && path === "/api/admin/logs") return handleAdminDashboardQueries(request, runtimeEnv, "logs");
   if (method === "GET" && path === "/api/admin/matches") return handleAdminDashboardQueries(request, runtimeEnv, "matches");
@@ -9458,7 +9617,7 @@ async function routeRequest(request, env, ctx = null) {
     return handleAdminUploadApk(request, runtimeEnv);
   }
   if (method === "POST" && path === "/api/admin/app-updates/publish") {
-    return handleAdminPublishRelease(request, runtimeEnv);
+    return handleAdminPublishRelease(request, runtimeEnv, ctx);
   }
   if ((method === "PUT" || method === "POST") && path === "/api/admin/app-updates/config") {
     return handleAdminUpdateAppConfig(request, runtimeEnv);
